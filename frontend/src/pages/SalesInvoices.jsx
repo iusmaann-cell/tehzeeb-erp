@@ -1,12 +1,47 @@
 import { useEffect, useState } from "react";
 import { api } from "../api";
 import { generateDocNumber } from "../docNumbers";
-import { Card, SectionTitle, Button, Input, Select, Table, Badge, formatPKR, FormPanel, confirmDialog, notify } from "../components/ui";
+import { Card, SectionTitle, Button, Input, Select, Table, Badge, Modal, formatPKR, FormPanel, confirmDialog, notify } from "../components/ui";
 import PaymentStatusModal from "../components/PaymentStatusModal";
+import { paymentMethodLabel } from "../components/PaymentMethodFields";
 import { printInvoice } from "../printInvoice";
 import { useAuth } from "../auth";
 
-const PAYMENT_TONES = { paid: "green", unpaid: "red" };
+const PAYMENT_TONES = { paid: "green", unpaid: "red", partial: "amber" };
+
+// paid / partly paid / unpaid — a part-paid invoice is still "unpaid" in the database, with amount_paid > 0.
+const payState = (row) => (row.payment_status === "paid" ? "paid" : (row.amount_paid || 0) > 0.01 ? "partial" : "unpaid");
+
+// Everything received on one invoice, with how it was paid, and a way to remove a mistaken entry.
+function InvoicePaymentsModal({ invoice, onClose, onChanged }) {
+  const [rows, setRows] = useState(null);
+  const load = () => api.getSalesInvoicePayments(invoice.id).then(setRows).catch(() => setRows([]));
+  useEffect(() => { load(); }, [invoice.id, invoice.amount_paid]);
+
+  async function remove(r) {
+    if (!(await confirmDialog(`Remove this payment of Rs. ${formatPKR(r.amount)}? ${invoice.invoice_number} will owe that amount again.`, { title: "Remove payment?", confirmLabel: "Yes, remove" }))) return;
+    try { await api.deleteSalesInvoicePayment(invoice.id, r.id); notify("Payment removed", "success"); onChanged(); }
+    catch (err) { notify(err.message, "error", "Can't remove this payment"); }
+  }
+
+  return (
+    <Modal title={`Payments — ${invoice.invoice_number}`} subtitle={`Total Rs. ${formatPKR(invoice.total_amount)} · Received Rs. ${formatPKR(invoice.amount_paid)} · Due Rs. ${formatPKR(invoice.balance_due)}`} onClose={onClose} wide>
+      {rows === null ? <div className="text-sm text-text-muted">Loading…</div> : (
+        <Table
+          emptyLabel="No payments recorded yet."
+          rows={rows}
+          columns={[
+            { key: "entry_date", label: "Date", render: (r) => new Date(r.entry_date).toLocaleDateString() },
+            { key: "amount", label: "Amount", mono: true, render: (r) => `Rs. ${formatPKR(r.amount)}` },
+            { key: "how", label: "How paid", render: (r) => paymentMethodLabel({ payment_method: r.payment_method, cheque_number: r.cheque_number, cheque_bank: r.cheque_bank, other_party_name: r.sender_name, other_party_bank: r.sender_bank, our_bank: r.received_bank }, true) },
+            { key: "notes", label: "Notes", render: (r) => r.notes || "—" },
+            { key: "x", label: "", render: (r) => <button type="button" className="text-xs text-red hover:underline" onClick={() => remove(r)}>Remove</button> },
+          ]}
+        />
+      )}
+    </Modal>
+  );
+}
 
 function emptyLine() { return { item_id: "", quantity: "", rate: "" }; }
 
@@ -25,7 +60,9 @@ export default function SalesInvoices() {
   const [notes, setNotes] = useState("");
   const [lines, setLines] = useState([emptyLine()]);
   const [error, setError] = useState("");
-  const [paymentModalInvoice, setPaymentModalInvoice] = useState(null);
+  const [paymentModalInvoice, setPaymentModalInvoice] = useState(null);   // pay the whole balance
+  const [partPayInvoice, setPartPayInvoice] = useState(null);             // record a part-payment
+  const [historyInvoice, setHistoryInvoice] = useState(null);            // list of payments
   const [invoiceSettings, setInvoiceSettings] = useState(null);
 
   async function load() {
@@ -52,13 +89,21 @@ export default function SalesInvoices() {
   }
 
   async function markUnpaid(invoice) {
-    if (!(await confirmDialog(`Mark ${invoice.invoice_number} as unpaid? This reverses the recorded payment in the distributor's ledger.`, { danger: false }))) return;
+    if (!(await confirmDialog(`Mark ${invoice.invoice_number} as unpaid? This reverses ${(invoice.amount_paid || 0) > 0 ? `all the payments recorded on it (Rs. ${formatPKR(invoice.amount_paid)})` : "the recorded payment"} in the distributor's ledger.`, { danger: false }))) return;
     await api.updateSalesInvoicePaymentStatus(invoice.id, { payment_status: "unpaid" });
     load();
   }
 
   async function confirmPaid(payload) {
     await api.updateSalesInvoicePaymentStatus(paymentModalInvoice.id, payload);
+    load();
+  }
+
+  async function confirmPartPayment(payload) {
+    const inv = partPayInvoice;
+    await api.addSalesInvoicePayment(inv.id, payload);
+    const total = payload.splits.reduce((s, sp) => s + sp.amount, 0);
+    notify(`Rs. ${formatPKR(total)} received on ${inv.invoice_number}`, "success");
     load();
   }
 
@@ -79,7 +124,9 @@ export default function SalesInvoices() {
       taxRate: row.tax_rate,
       taxAmount: row.tax_amount,
       total: row.total_amount,
-      paymentStatus: row.payment_status,
+      paymentStatus: payState(row),
+      amountPaid: row.amount_paid,
+      balanceDue: row.balance_due,
       notes: row.notes,
     });
   }
@@ -209,17 +256,29 @@ export default function SalesInvoices() {
             {
               key: "payment_status", label: "Payment",
               render: (row) => (
-                <button type="button" onClick={() => row.payment_status === "paid" ? markUnpaid(row) : setPaymentModalInvoice(row)} title="Click to change payment status">
-                  <Badge tone={PAYMENT_TONES[row.payment_status]}>{row.payment_status}</Badge>
-                </button>
+                <div>
+                  <button type="button" onClick={() => row.payment_status === "paid" ? markUnpaid(row) : setPaymentModalInvoice(row)}
+                    title={row.payment_status === "paid" ? "Click to mark unpaid (reverses all payments)" : "Click to receive the full balance"}>
+                    <Badge tone={PAYMENT_TONES[payState(row)]}>{payState(row) === "partial" ? "partly paid" : payState(row)}</Badge>
+                  </button>
+                  {payState(row) === "partial" && (
+                    <div className="text-[11px] text-text-muted mt-1">Received Rs. {formatPKR(row.amount_paid)} · Due Rs. {formatPKR(row.balance_due)}</div>
+                  )}
+                </div>
               ),
             },
             {
               key: "print", label: "",
               render: (row) => (
-                <div className="flex items-center gap-4">
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+                  {row.payment_status !== "paid" && (row.balance_due || 0) > 0.01 && (
+                    <button type="button" className="text-xs text-green font-bold hover:underline" onClick={() => setPartPayInvoice(row)}>Receive payment</button>
+                  )}
+                  {(row.amount_paid || 0) > 0 && (
+                    <button type="button" className="text-xs text-amber-soft hover:underline" onClick={() => setHistoryInvoice(row)}>Payments</button>
+                  )}
                   <button type="button" className="text-xs text-amber-soft hover:underline" onClick={() => handlePrint(row)}>Print</button>
-                  {canDelete && row.payment_status !== "paid" && (
+                  {canDelete && row.payment_status !== "paid" && !(row.amount_paid > 0) && (
                     <button type="button" className="text-xs text-red hover:underline" onClick={() => handleDelete(row)}>Delete</button>
                   )}
                 </div>
@@ -230,11 +289,31 @@ export default function SalesInvoices() {
         />
       </Card>
 
+      {partPayInvoice && (
+        <PaymentStatusModal
+          partial
+          title={`Receive payment — ${partPayInvoice.invoice_number}`}
+          amountLabel="Balance due"
+          amount={partPayInvoice.balance_due}
+          direction="incoming"
+          onClose={() => setPartPayInvoice(null)}
+          onSubmit={confirmPartPayment}
+        />
+      )}
+
+      {historyInvoice && (
+        <InvoicePaymentsModal
+          invoice={invoices.find((i) => i.id === historyInvoice.id) || historyInvoice}
+          onClose={() => setHistoryInvoice(null)}
+          onChanged={load}
+        />
+      )}
+
       {paymentModalInvoice && (
         <PaymentStatusModal
           title={`Mark ${paymentModalInvoice.invoice_number} as Paid`}
-          amountLabel="Invoice total"
-          amount={paymentModalInvoice.total_amount}
+          amountLabel={(paymentModalInvoice.amount_paid || 0) > 0 ? "Balance due" : "Invoice total"}
+          amount={paymentModalInvoice.balance_due ?? paymentModalInvoice.total_amount}
           direction="incoming"
           onClose={() => setPaymentModalInvoice(null)}
           onSubmit={confirmPaid}

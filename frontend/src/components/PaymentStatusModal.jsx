@@ -14,7 +14,7 @@ function emptySplit(prefillAmount = "") {
 // validate that the splits add up correctly, and formats it for display itself.
 // `vendorBankAccounts` (outgoing only, optional): passed through to each split
 // so a payment can be attributed to one of the vendor's registered accounts.
-export default function PaymentStatusModal({ title, amountLabel, amount, direction, vendorBankAccounts = [], partial = false, onClose, onSubmit }) {
+export default function PaymentStatusModal({ title, amountLabel, amount, direction, vendorBankAccounts = [], partial = false, preview, onClose, onSubmit }) {
   const [splits, setSplits] = useState([emptySplit(!partial && amount != null ? String(amount) : "")]);
   const [payDate, setPayDate] = useState(pktToday());
   const [saving, setSaving] = useState(false);
@@ -107,7 +107,16 @@ export default function PaymentStatusModal({ title, amountLabel, amount, directi
           ))}
         </div>
 
-        <Button type="button" variant="secondary" onClick={addSplit}>+ Add another payment method</Button>
+        <div className="flex flex-wrap items-center gap-3">
+          <Button type="button" variant="secondary" onClick={addSplit}>+ Add another payment method</Button>
+          {partial && amount != null && remaining > 0.01 && splits.length === 1 && (
+            <button type="button" className="text-xs text-amber-soft hover:underline" onClick={() => updateSplit(0, { amount: String(amount) })}>
+              Pay the full balance (Rs. {formatPKR(amount)})
+            </button>
+          )}
+        </div>
+
+        {preview && preview(allocated)}
 
         <div className={`text-xs ${isBalanced ? "text-green" : "text-goldtext font-semibold"}`}>
           {partial

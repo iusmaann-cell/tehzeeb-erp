@@ -3,7 +3,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 from sqlalchemy import func
 from typing import List, Optional
-from .. import models, schemas
+from .. import models, schemas, receivables
 from ..database import get_db
 
 router = APIRouter(prefix="/distributors", tags=["Distributors"])
@@ -112,20 +112,54 @@ def get_distributor_balance(distributor_id: int, db: Session = Depends(get_db)):
     return schemas.DistributorBalanceOut(distributor_id=distributor.id, distributor_name=distributor.name, balance=balance)
 
 
-@router.post("/{distributor_id}/payment")
-def record_payment(distributor_id: int, amount: float, notes: str = "", db: Session = Depends(get_db)):
+def _get_distributor(distributor_id: int, db: Session) -> models.Distributor:
     distributor = db.query(models.Distributor).filter(models.Distributor.id == distributor_id).first()
     if not distributor:
         raise HTTPException(status_code=404, detail="Distributor not found")
-    db.add(models.DistributorLedgerEntry(
-        distributor_id=distributor_id,
-        direction=models.LedgerDirection.credit,
-        amount=amount,
-        ref_type="PAYMENT",
-        notes=notes,
-    ))
+    return distributor
+
+
+@router.get("/{distributor_id}/open-invoices")
+def get_open_invoices(distributor_id: int, db: Session = Depends(get_db)):
+    """What this distributor still owes, in the order a payment will clear it (oldest first): the opening balance,
+    then invoices by date. Powers the 'Receive payment' preview."""
+    d = _get_distributor(distributor_id, db)
+    items = receivables.open_items(db, distributor_id)
+    return {"distributor_id": d.id, "distributor_name": d.name, "items": items,
+            "total_owed": round(sum(i["balance"] for i in items), 2)}
+
+
+@router.post("/{distributor_id}/payments")
+def receive_distributor_payment(distributor_id: int, body: schemas.ReceiptCreate, db: Session = Depends(get_db)):
+    """
+    A payment from the distributor that is applied to their OLDEST open items first (FIFO): the opening balance, then
+    invoices in date order. Partial amounts are fine — the last item cleared may stay part-paid. It cannot be more than
+    what they owe. Each cleared item gets its own ledger credit carrying the cash / cheque / online details.
+    """
+    d = _get_distributor(distributor_id, db)
+    result = receivables.receive_fifo(db, d, body.splits, body.payment_date, body.notes)
     db.commit()
-    return {"message": "Payment recorded", "distributor_id": distributor_id, "amount": amount}
+    return result
+
+
+@router.post("/{distributor_id}/payment")
+def record_payment(distributor_id: int, amount: float, notes: str = "", db: Session = Depends(get_db)):
+    """Older, simple form: a cash payment of `amount`, applied oldest-invoice-first like everything else."""
+    d = _get_distributor(distributor_id, db)
+    split = schemas.PaymentSplitLine(amount=amount, payment_method=models.PaymentMethod.cash)
+    result = receivables.receive_fifo(db, d, [split], None, notes or None)
+    db.commit()
+    return {"message": "Payment recorded", "distributor_id": distributor_id, "amount": amount, **result}
+
+
+@router.delete("/{distributor_id}/payments/{entry_id}")
+def delete_distributor_payment(distributor_id: int, entry_id: int, db: Session = Depends(get_db)):
+    """Removes ONE recorded payment line (entered by mistake). The invoice (or opening balance) it cleared owes that
+    amount again. A payment that was spread over several invoices has one line per invoice — remove each of them."""
+    _get_distributor(distributor_id, db)
+    receivables.remove_receipt_entry(db, distributor_id, entry_id)
+    db.commit()
+    return {"deleted": True}
 
 
 @router.get("/{distributor_id}/ledger", response_model=schemas.DistributorLedgerDetailOut)

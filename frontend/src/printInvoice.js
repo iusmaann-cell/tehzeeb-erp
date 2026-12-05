@@ -15,7 +15,9 @@ export function printInvoice(settings, invoice) {
     taxRate,
     taxAmount,
     total,
-    paymentStatus,
+    paymentStatus,        // "paid" | "unpaid" | "partial"
+    amountPaid,           // optional — received so far
+    balanceDue,           // optional — still owed
     notes,
   } = invoice;
 
@@ -53,6 +55,7 @@ export function printInvoice(settings, invoice) {
         .status { display: inline-block; padding: 2px 10px; border-radius: 4px; font-size: 12px; font-weight: bold; }
         .status.paid { background: #d4edda; color: #155724; }
         .status.unpaid { background: #f8d7da; color: #721c24; }
+        .status.partial { background: #fff3cd; color: #7a5a10; }
         @media print { body { margin: 10mm; } }
       </style>
     </head>
@@ -69,7 +72,7 @@ export function printInvoice(settings, invoice) {
           <div class="doc-title">${docType}</div>
           <div>#${invoiceNumber}</div>
           <div>${new Date(date).toLocaleDateString()}</div>
-          <div style="margin-top:8px;"><span class="status ${paymentStatus}">${paymentStatus.toUpperCase()}</span></div>
+          <div style="margin-top:8px;"><span class="status ${paymentStatus}">${paymentStatus === "partial" ? "PARTLY PAID" : paymentStatus.toUpperCase()}</span></div>
         </div>
       </div>
 
@@ -84,6 +87,7 @@ export function printInvoice(settings, invoice) {
         <div><span>Subtotal</span><span>Rs. ${Number(subtotal).toLocaleString()}</span></div>
         ${taxRate ? `<div><span>Tax (${taxRate}%)</span><span>Rs. ${Number(taxAmount).toLocaleString()}</span></div>` : ""}
         <div class="grand"><span>Total</span><span>Rs. ${Number(total).toLocaleString()}</span></div>
+        ${paymentStatus === "partial" ? `<div><span>Received so far</span><span>Rs. ${Number(amountPaid || 0).toLocaleString()}</span></div><div class="grand"><span>Balance due</span><span>Rs. ${Number(balanceDue || 0).toLocaleString()}</span></div>` : ""}
       </div>
 
       ${notes ? `<div style="margin-top:16px;"><strong>Notes:</strong> ${notes}</div>` : ""}

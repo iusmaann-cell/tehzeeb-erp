@@ -1,0 +1,1056 @@
+diff --git a/README.md b/README.md
+index c71a7e8..7ecda4b 100644
+--- a/README.md
++++ b/README.md
+@@ -714,3 +714,10 @@ Corrected cost now follows stock moved between warehouses/tanks (the IN and OUT
+ ## Phase 32 — output item shown in the production order list
+ 
+ `ProductionOrders.jsx`: the Order # column now shows the output item name (primary output; any non-loss output if none is primary) under the order number, and the search box also matches the output item name. Frontend only.
++
++## Phase 33 — part-payments on sales invoices + distributor payments that clear invoices first-in-first-out
++
++- **Sales Invoices**: every unpaid invoice has **Receive payment** (any amount up to the balance; one or several methods) and **Payments** (history, with Remove for a mistaken entry). The list shows *Received / Due* and a **partly paid** badge; the invoice flips to paid when the balance reaches zero. Marking an invoice unpaid reverses all its payments. An invoice with payments can't be deleted.
++- **Distributors**: **Receive payment** on the list and inside the ledger. The amount clears the opening balance first, then invoices by date (FIFO); the dialog previews exactly what it will clear. Overpaying (advances) is rejected. Payment lines in the ledger have a Remove link.
++- **Methods** — cash; cheque (cheque number + bank it is drawn on); online (sender name, sender's bank, and *our* bank that received it). Details are stored on each ledger credit line and shown in the ledger.
++- No new tables or columns: `backend/app/receivables.py` derives balances from the distributor ledger (`SALES_PAYMENT` / `OPENING_PAYMENT` credits). New endpoints: `GET/POST /sales-invoices/{id}/payments`, `DELETE /sales-invoices/{id}/payments/{entry}`, `GET /distributors/{id}/open-invoices`, `POST /distributors/{id}/payments`, `DELETE /distributors/{id}/payments/{entry}`.
+diff --git a/backend/app/receivables.py b/backend/app/receivables.py
+new file mode 100644
+index 0000000..9af3639
+--- /dev/null
++++ b/backend/app/receivables.py
+@@ -0,0 +1,227 @@
++"""
++Money received from distributors: part-payments on a sales invoice, and distributor-level payments that
++clear the oldest invoices first (FIFO).
++
++Nothing here stores a running balance. The distributor ledger (DistributorLedgerEntry) stays the single
++source of truth; what is still owed on an invoice is simply
++
++    invoice total  -  sum of its SALES_PAYMENT credit entries
++
++and the distributor's opening balance (money owed from before the system) is cleared by OPENING_PAYMENT
++credit entries. A payment is therefore one or more credit entries, each pointing at the invoice (or the
++opening balance) it cleared, carrying the payment-method details (cash / cheque / online).
++
++FIFO order = opening balance first (it pre-dates every invoice), then invoices by invoice date, then id.
++"""
++import datetime
++from typing import List, Optional
++
++from fastapi import HTTPException
++from sqlalchemy import func
++from sqlalchemy.orm import Session
++
++from . import models, schemas
++
++EPS = 0.01
++
++
++# ------------------------------------------------------------------ what is owed
++def paid_by_invoice(db: Session, invoice_ids: Optional[List[int]] = None) -> dict:
++    """{invoice_id: total received so far}, from the ledger."""
++    q = db.query(models.DistributorLedgerEntry.ref_id, func.coalesce(func.sum(models.DistributorLedgerEntry.amount), 0.0)).filter(
++        models.DistributorLedgerEntry.ref_type == "SALES_PAYMENT",
++        models.DistributorLedgerEntry.direction == models.LedgerDirection.credit,
++    )
++    if invoice_ids is not None:
++        if not invoice_ids:
++            return {}
++        q = q.filter(models.DistributorLedgerEntry.ref_id.in_(invoice_ids))
++    return {ref_id: total for ref_id, total in q.group_by(models.DistributorLedgerEntry.ref_id).all()}
++
++
++def invoice_balance(invoice: models.SalesInvoice, paid: float) -> float:
++    """What is still owed on one invoice (an invoice flagged paid owes nothing)."""
++    if invoice.payment_status == models.PaymentStatus.paid:
++        return 0.0
++    return max(round(invoice.total_amount - paid, 2), 0.0)
++
++
++def decorate_invoices(invoices: List[models.SalesInvoice], db: Session) -> List[models.SalesInvoice]:
++    """Attach amount_paid / balance_due (not stored columns) so SalesInvoiceOut can show them."""
++    paid = paid_by_invoice(db, [i.id for i in invoices])
++    for inv in invoices:
++        p = paid.get(inv.id, 0.0)
++        inv.amount_paid = round(p if inv.payment_status != models.PaymentStatus.paid else max(p, inv.total_amount), 2)
++        inv.balance_due = invoice_balance(inv, p)
++    return invoices
++
++
++def opening_outstanding(db: Session, distributor_id: int) -> dict:
++    """The opening balance still owed: {'total', 'paid', 'balance', 'date'} (balance 0 if there is none)."""
++    entry = db.query(models.DistributorLedgerEntry).filter(
++        models.DistributorLedgerEntry.distributor_id == distributor_id,
++        models.DistributorLedgerEntry.ref_type == "OPENING_BALANCE",
++    ).first()
++    total = entry.amount if entry else 0.0
++    paid = db.query(func.coalesce(func.sum(models.DistributorLedgerEntry.amount), 0.0)).filter(
++        models.DistributorLedgerEntry.distributor_id == distributor_id,
++        models.DistributorLedgerEntry.ref_type == "OPENING_PAYMENT",
++        models.DistributorLedgerEntry.direction == models.LedgerDirection.credit,
++    ).scalar() or 0.0
++    return {"total": total, "paid": paid, "balance": max(round(total - paid, 2), 0.0),
++            "date": entry.entry_date if entry else None}
++
++
++def open_items(db: Session, distributor_id: int) -> List[dict]:
++    """Everything this distributor still owes, oldest first (the FIFO queue)."""
++    items = []
++    opening = opening_outstanding(db, distributor_id)
++    if opening["balance"] > EPS:
++        items.append({"kind": "opening", "id": distributor_id, "number": "Opening balance", "date": opening["date"],
++                      "total": opening["total"], "paid": opening["paid"], "balance": opening["balance"]})
++    invoices = db.query(models.SalesInvoice).filter(models.SalesInvoice.distributor_id == distributor_id).order_by(
++        models.SalesInvoice.invoice_date, models.SalesInvoice.id).all()
++    paid = paid_by_invoice(db, [i.id for i in invoices])
++    for inv in invoices:
++        bal = invoice_balance(inv, paid.get(inv.id, 0.0))
++        if bal > EPS:
++            items.append({"kind": "invoice", "id": inv.id, "number": inv.invoice_number, "date": inv.invoice_date,
++                          "total": inv.total_amount, "paid": paid.get(inv.id, 0.0), "balance": bal})
++    return items
++
++
++# ------------------------------------------------------------------ validation
++def validate_receipt_split(split: schemas.PaymentSplitLine):
++    """Rules for money coming IN: cash needs nothing; a cheque needs its number and the bank it is drawn on;
++    an online transfer needs who sent it, the sender's bank and the bank of ours that received it."""
++    if split.amount is None or split.amount <= 0:
++        raise HTTPException(status_code=400, detail="Payment amounts must be above zero.")
++    if split.payment_method == models.PaymentMethod.cheque:
++        if not (split.cheque_number or "").strip() or not (split.cheque_bank or "").strip():
++            raise HTTPException(status_code=400, detail="A cheque payment needs the cheque number and the bank it is drawn on.")
++    elif split.payment_method == models.PaymentMethod.online:
++        if not (split.other_party_name or "").strip() or not (split.other_party_bank or "").strip():
++            raise HTTPException(status_code=400, detail="An online transfer needs the sender's name and the sender's bank.")
++        if not (split.our_bank or "").strip():
++            raise HTTPException(status_code=400, detail="An online transfer needs the bank that received the money (our bank).")
++
++
++def _validate_splits(splits: List[schemas.PaymentSplitLine]) -> float:
++    if not splits:
++        raise HTTPException(status_code=400, detail="Enter the payment amount.")
++    for sp in splits:
++        validate_receipt_split(sp)
++    return round(sum(sp.amount for sp in splits), 2)
++
++
++# ------------------------------------------------------------------ posting
++def _post_credit(db, distributor_id, ref_type, ref_id, amount, date, notes, split):
++    db.add(models.DistributorLedgerEntry(
++        distributor_id=distributor_id, direction=models.LedgerDirection.credit, amount=round(amount, 2),
++        ref_type=ref_type, ref_id=ref_id, entry_date=date, notes=notes,
++        payment_method=split.payment_method, cheque_number=(split.cheque_number or None),
++        cheque_bank=(split.cheque_bank or None), our_bank=(split.our_bank or None),
++        other_party_name=(split.other_party_name or None), other_party_bank=(split.other_party_bank or None),
++    ))
++
++
++def sync_invoice_status(db: Session, invoice: models.SalesInvoice):
++    """paid when nothing is owed any more, otherwise unpaid (a part-paid invoice stays 'unpaid' with amount_paid > 0)."""
++    db.flush()
++    paid = paid_by_invoice(db, [invoice.id]).get(invoice.id, 0.0)
++    invoice.payment_status = (models.PaymentStatus.paid if invoice.total_amount - paid <= EPS
++                              else models.PaymentStatus.unpaid)
++
++
++def receive_for_invoice(db: Session, invoice: models.SalesInvoice, splits, payment_date, notes):
++    """A part-payment (or the final payment) against ONE invoice. Any amount up to what is still owed."""
++    total = _validate_splits(splits)
++    paid = paid_by_invoice(db, [invoice.id]).get(invoice.id, 0.0)
++    owed = invoice_balance(invoice, paid)
++    if owed <= EPS:
++        raise HTTPException(status_code=400, detail=f"Nothing is owed on {invoice.invoice_number}.")
++    if total > owed + EPS:
++        raise HTTPException(status_code=400,
++                            detail=f"This payment (Rs. {total:,.2f}) is more than the balance due on {invoice.invoice_number} (Rs. {owed:,.2f}).")
++    date = payment_date or datetime.datetime.utcnow()
++    for i, sp in enumerate(splits, start=1):
++        note = notes or f"Payment received for {invoice.invoice_number}"
++        if len(splits) > 1:
++            note += f" (split {i}/{len(splits)})"
++        _post_credit(db, invoice.distributor_id, "SALES_PAYMENT", invoice.id, sp.amount, date, note, sp)
++    sync_invoice_status(db, invoice)
++
++
++def receive_fifo(db: Session, distributor: models.Distributor, splits, payment_date, notes) -> dict:
++    """
++    A payment from a distributor that is not tied to one invoice. The money clears the OLDEST open items first:
++    the opening balance, then invoices in date order. Each cleared (or part-cleared) item gets its own credit entry
++    carrying this payment's cash/cheque/online details. Cannot exceed what the distributor owes.
++    """
++    total = _validate_splits(splits)
++    queue = open_items(db, distributor.id)
++    owed = round(sum(i["balance"] for i in queue), 2)
++    if not queue:
++        raise HTTPException(status_code=400, detail=f"{distributor.name} owes nothing on any open invoice.")
++    if total > owed + EPS:
++        raise HTTPException(status_code=400,
++                            detail=f"This payment (Rs. {total:,.2f}) is more than {distributor.name} owes (Rs. {owed:,.2f}).")
++
++    date = payment_date or datetime.datetime.utcnow()
++    receipt = "RCPT-" + datetime.datetime.utcnow().strftime("%y%m%d-%H%M%S")
++    remaining = {(i["kind"], i["id"]): i["balance"] for i in queue}
++    touched = {}   # (kind, id) -> amount applied in this payment
++    for sp in splits:
++        left = round(sp.amount, 2)
++        for item in queue:
++            if left <= EPS:
++                break
++            key = (item["kind"], item["id"])
++            room = remaining[key]
++            if room <= EPS:
++                continue
++            chunk = round(min(left, room), 2)
++            left = round(left - chunk, 2)
++            remaining[key] = round(room - chunk, 2)
++            touched[key] = round(touched.get(key, 0.0) + chunk, 2)
++            label = "opening balance" if item["kind"] == "opening" else item["number"]
++            note = f"{notes or 'Payment received'} — {receipt}, applied to {label} (oldest first)"
++            if item["kind"] == "opening":
++                _post_credit(db, distributor.id, "OPENING_PAYMENT", distributor.id, chunk, date, note, sp)
++            else:
++                _post_credit(db, distributor.id, "SALES_PAYMENT", item["id"], chunk, date, note, sp)
++        if left > EPS:   # cannot happen after the check above; guards rounding drift
++            raise HTTPException(status_code=400, detail="The payment could not be fully applied — please try again.")
++
++    db.flush()
++    applied = []
++    for item in queue:
++        key = (item["kind"], item["id"])
++        if key not in touched:
++            continue
++        if item["kind"] == "invoice":
++            inv = db.query(models.SalesInvoice).filter(models.SalesInvoice.id == item["id"]).first()
++            sync_invoice_status(db, inv)
++        applied.append({"kind": item["kind"], "number": item["number"], "applied": touched[key],
++                        "balance_after": remaining[key], "cleared": remaining[key] <= EPS})
++    return {"receipt": receipt, "total": total, "applied": applied,
++            "still_owed": round(owed - total, 2)}
++
++
++def remove_receipt_entry(db: Session, distributor_id: int, entry_id: int):
++    """Delete ONE recorded payment line (entered by mistake) and re-open whatever it had cleared."""
++    entry = db.query(models.DistributorLedgerEntry).filter(
++        models.DistributorLedgerEntry.id == entry_id,
++        models.DistributorLedgerEntry.distributor_id == distributor_id,
++        models.DistributorLedgerEntry.direction == models.LedgerDirection.credit,
++        models.DistributorLedgerEntry.ref_type.in_(("SALES_PAYMENT", "OPENING_PAYMENT")),
++    ).first()
++    if not entry:
++        raise HTTPException(status_code=404, detail="Payment not found")
++    invoice_id = entry.ref_id if entry.ref_type == "SALES_PAYMENT" else None
++    db.delete(entry)
++    db.flush()
++    if invoice_id:
++        inv = db.query(models.SalesInvoice).filter(models.SalesInvoice.id == invoice_id).first()
++        if inv:
++            sync_invoice_status(db, inv)
+diff --git a/backend/app/routers/distributors.py b/backend/app/routers/distributors.py
+index 3af58c6..1425bc5 100644
+--- a/backend/app/routers/distributors.py
++++ b/backend/app/routers/distributors.py
+@@ -3,7 +3,7 @@ from fastapi import APIRouter, Depends, HTTPException
+ from sqlalchemy.orm import Session
+ from sqlalchemy import func
+ from typing import List, Optional
+-from .. import models, schemas
++from .. import models, schemas, receivables
+ from ..database import get_db
+ 
+ router = APIRouter(prefix="/distributors", tags=["Distributors"])
+@@ -112,20 +112,54 @@ def get_distributor_balance(distributor_id: int, db: Session = Depends(get_db)):
+     return schemas.DistributorBalanceOut(distributor_id=distributor.id, distributor_name=distributor.name, balance=balance)
+ 
+ 
+-@router.post("/{distributor_id}/payment")
+-def record_payment(distributor_id: int, amount: float, notes: str = "", db: Session = Depends(get_db)):
++def _get_distributor(distributor_id: int, db: Session) -> models.Distributor:
+     distributor = db.query(models.Distributor).filter(models.Distributor.id == distributor_id).first()
+     if not distributor:
+         raise HTTPException(status_code=404, detail="Distributor not found")
+-    db.add(models.DistributorLedgerEntry(
+-        distributor_id=distributor_id,
+-        direction=models.LedgerDirection.credit,
+-        amount=amount,
+-        ref_type="PAYMENT",
+-        notes=notes,
+-    ))
++    return distributor
++
++
++@router.get("/{distributor_id}/open-invoices")
++def get_open_invoices(distributor_id: int, db: Session = Depends(get_db)):
++    """What this distributor still owes, in the order a payment will clear it (oldest first): the opening balance,
++    then invoices by date. Powers the 'Receive payment' preview."""
++    d = _get_distributor(distributor_id, db)
++    items = receivables.open_items(db, distributor_id)
++    return {"distributor_id": d.id, "distributor_name": d.name, "items": items,
++            "total_owed": round(sum(i["balance"] for i in items), 2)}
++
++
++@router.post("/{distributor_id}/payments")
++def receive_distributor_payment(distributor_id: int, body: schemas.ReceiptCreate, db: Session = Depends(get_db)):
++    """
++    A payment from the distributor that is applied to their OLDEST open items first (FIFO): the opening balance, then
++    invoices in date order. Partial amounts are fine — the last item cleared may stay part-paid. It cannot be more than
++    what they owe. Each cleared item gets its own ledger credit carrying the cash / cheque / online details.
++    """
++    d = _get_distributor(distributor_id, db)
++    result = receivables.receive_fifo(db, d, body.splits, body.payment_date, body.notes)
++    db.commit()
++    return result
++
++
++@router.post("/{distributor_id}/payment")
++def record_payment(distributor_id: int, amount: float, notes: str = "", db: Session = Depends(get_db)):
++    """Older, simple form: a cash payment of `amount`, applied oldest-invoice-first like everything else."""
++    d = _get_distributor(distributor_id, db)
++    split = schemas.PaymentSplitLine(amount=amount, payment_method=models.PaymentMethod.cash)
++    result = receivables.receive_fifo(db, d, [split], None, notes or None)
++    db.commit()
++    return {"message": "Payment recorded", "distributor_id": distributor_id, "amount": amount, **result}
++
++
++@router.delete("/{distributor_id}/payments/{entry_id}")
++def delete_distributor_payment(distributor_id: int, entry_id: int, db: Session = Depends(get_db)):
++    """Removes ONE recorded payment line (entered by mistake). The invoice (or opening balance) it cleared owes that
++    amount again. A payment that was spread over several invoices has one line per invoice — remove each of them."""
++    _get_distributor(distributor_id, db)
++    receivables.remove_receipt_entry(db, distributor_id, entry_id)
+     db.commit()
+-    return {"message": "Payment recorded", "distributor_id": distributor_id, "amount": amount}
++    return {"deleted": True}
+ 
+ 
+ @router.get("/{distributor_id}/ledger", response_model=schemas.DistributorLedgerDetailOut)
+diff --git a/backend/app/routers/sales.py b/backend/app/routers/sales.py
+index 3078990..099d2f0 100644
+--- a/backend/app/routers/sales.py
++++ b/backend/app/routers/sales.py
+@@ -2,7 +2,7 @@ import datetime
+ from fastapi import APIRouter, Depends, HTTPException
+ from sqlalchemy.orm import Session
+ from typing import List
+-from .. import models, schemas
++from .. import models, schemas, receivables
+ from ..database import get_db
+ from ..security import require_action
+ 
+@@ -321,7 +321,7 @@ def create_sales_invoice(invoice: schemas.SalesInvoiceCreate, db: Session = Depe
+ 
+     db.commit()
+     db.refresh(db_invoice)
+-    return db_invoice
++    return _invoice_out(db_invoice, db)
+ 
+ 
+ @router.get("/sales-invoices/", response_model=List[schemas.SalesInvoiceOut])
+@@ -329,86 +329,104 @@ def list_sales_invoices(distributor_id: int = None, db: Session = Depends(get_db
+     query = db.query(models.SalesInvoice)
+     if distributor_id:
+         query = query.filter(models.SalesInvoice.distributor_id == distributor_id)
+-    return query.order_by(models.SalesInvoice.id.desc()).all()
+-
+-
+-def _validate_incoming_split(split: schemas.PaymentSplitLine):
+-    if split.amount <= 0:
+-        raise HTTPException(status_code=400, detail="Each payment split must be greater than zero")
+-    if split.payment_method == models.PaymentMethod.cheque:
+-        if not split.cheque_number or not split.cheque_bank:
+-            raise HTTPException(status_code=400, detail="Cheque payments need a cheque number and bank")
+-    elif split.payment_method == models.PaymentMethod.online:
+-        if not split.other_party_name or not split.other_party_bank:
+-            raise HTTPException(status_code=400, detail="Online transfers need the other party's name and bank")
+-
+-
+-def _validate_splits_total(update: schemas.PaymentStatusUpdate, total_owed: float):
+-    if update.payment_status != models.PaymentStatus.paid:
+-        return
+-    if not update.splits:
+-        raise HTTPException(status_code=400, detail="At least one payment split is required when marking as paid")
+-    for split in update.splits:
+-        _validate_incoming_split(split)
+-    splits_total = sum(s.amount for s in update.splits)
+-    if abs(splits_total - total_owed) > 0.01:
+-        raise HTTPException(
+-            status_code=400,
+-            detail=f"Payment splits add up to Rs. {splits_total:,.2f}, but the amount owed is Rs. {total_owed:,.2f}",
+-        )
++    return receivables.decorate_invoices(query.order_by(models.SalesInvoice.id.desc()).all(), db)
+ 
+ 
+-@router.patch("/sales-invoices/{invoice_id}/payment-status", response_model=schemas.SalesInvoiceOut)
+-def update_sales_invoice_payment_status(invoice_id: int, update: schemas.PaymentStatusUpdate, db: Session = Depends(get_db)):
+-    """
+-    Marks a sales invoice paid or unpaid. Marking paid posts one credit to the
+-    distributor's ledger per payment split — together they must add up to the
+-    full invoice total. Marking unpaid again reverses every one of those entries.
+-    """
++def _get_invoice(invoice_id: int, db: Session) -> models.SalesInvoice:
+     invoice = db.query(models.SalesInvoice).filter(models.SalesInvoice.id == invoice_id).first()
+     if not invoice:
+         raise HTTPException(status_code=404, detail="Sales invoice not found")
++    return invoice
+ 
+-    _validate_splits_total(update, invoice.total_amount)
+ 
+-    existing_payments = db.query(models.DistributorLedgerEntry).filter(
+-        models.DistributorLedgerEntry.ref_type == "SALES_PAYMENT",
+-        models.DistributorLedgerEntry.ref_id == invoice.id,
+-    ).all()
++def _invoice_out(invoice: models.SalesInvoice, db: Session) -> models.SalesInvoice:
++    return receivables.decorate_invoices([invoice], db)[0]
++
++
++@router.patch("/sales-invoices/{invoice_id}/payment-status", response_model=schemas.SalesInvoiceOut)
++def update_sales_invoice_payment_status(invoice_id: int, update: schemas.PaymentStatusUpdate, db: Session = Depends(get_db)):
++    """
++    Marks a sales invoice paid or unpaid.
++    * paid: receives the WHOLE remaining balance in one go — the splits must add up to what is still owed
++      (for an invoice with part-payments already recorded that is the balance, not the invoice total).
++    * unpaid: reverses EVERY payment recorded on the invoice (part-payments included).
++    To receive only part of the amount, use POST /sales-invoices/{id}/payments instead.
++    """
++    invoice = _get_invoice(invoice_id, db)
++    paid_so_far = receivables.paid_by_invoice(db, [invoice.id]).get(invoice.id, 0.0)
+ 
+     if update.payment_status == models.PaymentStatus.paid:
+-        if existing_payments:
++        owed = receivables.invoice_balance(invoice, paid_so_far)
++        if owed <= receivables.EPS:
+             raise HTTPException(status_code=400, detail="This invoice is already marked paid")
+-        payment_date = update.payment_date or datetime.datetime.utcnow()
+-        split_count = len(update.splits)
+-        for i, split in enumerate(update.splits, start=1):
+-            note = update.notes or f"Payment received for {invoice.invoice_number}"
+-            if split_count > 1:
+-                note += f" (split {i}/{split_count})"
+-            db.add(models.DistributorLedgerEntry(
+-                distributor_id=invoice.distributor_id,
+-                direction=models.LedgerDirection.credit,
+-                amount=split.amount,
+-                ref_type="SALES_PAYMENT",
+-                ref_id=invoice.id,
+-                entry_date=payment_date,
+-                notes=note,
+-                payment_method=split.payment_method,
+-                cheque_number=split.cheque_number,
+-                cheque_bank=split.cheque_bank,
+-                our_bank=split.our_bank,
+-                other_party_name=split.other_party_name,
+-                other_party_bank=split.other_party_bank,
+-            ))
+-        invoice.payment_status = models.PaymentStatus.paid
++        if not update.splits:
++            raise HTTPException(status_code=400, detail="At least one payment split is required when marking as paid")
++        total = round(sum(s.amount for s in update.splits), 2)
++        if abs(total - owed) > 0.01:
++            raise HTTPException(
++                status_code=400,
++                detail=f"Payment splits add up to Rs. {total:,.2f}, but the amount owed is Rs. {owed:,.2f}",
++            )
++        receivables.receive_for_invoice(db, invoice, update.splits, update.payment_date, update.notes)
+     else:
+-        for entry in existing_payments:
++        for entry in db.query(models.DistributorLedgerEntry).filter(
++            models.DistributorLedgerEntry.ref_type == "SALES_PAYMENT",
++            models.DistributorLedgerEntry.ref_id == invoice.id,
++        ).all():
+             db.delete(entry)
+         invoice.payment_status = models.PaymentStatus.unpaid
+ 
+     db.commit()
+     db.refresh(invoice)
+-    return invoice
++    return _invoice_out(invoice, db)
++
++
++@router.get("/sales-invoices/{invoice_id}/payments")
++def list_sales_invoice_payments(invoice_id: int, db: Session = Depends(get_db)):
++    """Every payment received against this invoice, oldest first, with how it was paid."""
++    invoice = _get_invoice(invoice_id, db)
++    rows = db.query(models.DistributorLedgerEntry).filter(
++        models.DistributorLedgerEntry.ref_type == "SALES_PAYMENT",
++        models.DistributorLedgerEntry.ref_id == invoice.id,
++        models.DistributorLedgerEntry.direction == models.LedgerDirection.credit,
++    ).order_by(models.DistributorLedgerEntry.entry_date, models.DistributorLedgerEntry.id).all()
++    return [{
++        "id": r.id, "amount": r.amount, "entry_date": r.entry_date,
++        "payment_method": getattr(r.payment_method, "value", r.payment_method),
++        "cheque_number": r.cheque_number, "cheque_bank": r.cheque_bank,
++        "sender_name": r.other_party_name, "sender_bank": r.other_party_bank, "received_bank": r.our_bank,
++        "notes": r.notes,
++    } for r in rows]
++
++
++@router.post("/sales-invoices/{invoice_id}/payments", response_model=schemas.SalesInvoiceOut)
++def add_sales_invoice_payment(invoice_id: int, body: schemas.ReceiptCreate, db: Session = Depends(get_db)):
++    """
++    Records a partial (or final) payment against ONE invoice — e.g. 300,000 on the 1st, 500,000 on the 10th.
++    Any amount above zero up to what is still owed; once nothing is owed the invoice flips to paid by itself.
++    """
++    invoice = _get_invoice(invoice_id, db)
++    receivables.receive_for_invoice(db, invoice, body.splits, body.payment_date, body.notes)
++    db.commit()
++    db.refresh(invoice)
++    return _invoice_out(invoice, db)
++
++
++@router.delete("/sales-invoices/{invoice_id}/payments/{entry_id}", response_model=schemas.SalesInvoiceOut)
++def delete_sales_invoice_payment(invoice_id: int, entry_id: int, db: Session = Depends(get_db)):
++    """Removes one recorded payment line (entered by mistake); the invoice owes that amount again."""
++    invoice = _get_invoice(invoice_id, db)
++    entry = db.query(models.DistributorLedgerEntry).filter(
++        models.DistributorLedgerEntry.id == entry_id,
++        models.DistributorLedgerEntry.ref_type == "SALES_PAYMENT",
++        models.DistributorLedgerEntry.ref_id == invoice.id,
++    ).first()
++    if not entry:
++        raise HTTPException(status_code=404, detail="Payment not found")
++    receivables.remove_receipt_entry(db, invoice.distributor_id, entry_id)
++    db.commit()
++    db.refresh(invoice)
++    return _invoice_out(invoice, db)
+ 
+ 
+ @router.delete("/sales-invoices/{invoice_id}", dependencies=[Depends(require_action("delete_sales_invoices"))])
+diff --git a/backend/app/schemas.py b/backend/app/schemas.py
+index 00c3462..b547bea 100644
+--- a/backend/app/schemas.py
++++ b/backend/app/schemas.py
+@@ -195,9 +195,9 @@ class POLineOut(POLineBase):
+ 
+ class PaymentSplitLine(BaseModel):
+     """One slice of a (possibly split) payment — e.g. part cash, part a specific
+-    bank transfer. The amounts across all splits for one payment must add up to
+-    the full amount owed; this isn't a partial-payment feature, just multiple
+-    methods/accounts covering one full payment."""
++    bank transfer. For incoming money: other_party_name = who sent it, other_party_bank =
++    the sender's bank, our_bank = the bank of ours that received it, cheque_bank = the bank
++    the cheque is drawn on. For outgoing money (vendors) our_bank is OUR sending bank."""
+     amount: float
+     payment_method: PaymentMethod
+     cheque_number: Optional[str] = None
+@@ -264,6 +264,15 @@ class POPaymentCreate(BaseModel):
+     notes: Optional[str] = None
+ 
+ 
++class ReceiptCreate(BaseModel):
++    """Money received from a distributor: a part-payment (or the final one) on one invoice, or a payment
++    from a distributor that is applied to their oldest open invoices first. Any amount up to what is owed;
++    `splits` lets one payment be made of several methods (e.g. part cash, part cheque)."""
++    payment_date: Optional[datetime.datetime] = None
++    splits: List[PaymentSplitLine]
++    notes: Optional[str] = None
++
++
+ class PaymentStatusUpdate(BaseModel):
+     """Used to mark a PO / commission invoice / sales invoice paid or unpaid.
+     When marking paid, `splits` is required and must add up to the full amount
+@@ -778,6 +787,8 @@ class SalesInvoiceOut(BaseModel):
+     tax_amount: float
+     total_amount: float
+     payment_status: PaymentStatus
++    amount_paid: float = 0.0      # received so far (from the ledger) — not a stored column
++    balance_due: float = 0.0      # still owed
+     notes: Optional[str] = None
+     lines: List[SalesInvoiceLineOut]
+     class Config:
+diff --git a/frontend/src/api.js b/frontend/src/api.js
+index 5348ee1..31c92fd 100644
+--- a/frontend/src/api.js
++++ b/frontend/src/api.js
+@@ -208,6 +208,9 @@ export const api = {
+   updateDistributor: (id, data) => request(`/distributors/${id}`, { method: "PUT", body: JSON.stringify(data) }),
+   deleteDistributor: (id) => request(`/distributors/${id}`, { method: "DELETE" }),
+   getDistributorBalance: (id) => request(`/distributors/${id}/balance`),
++  getDistributorOpenInvoices: (id) => request(`/distributors/${id}/open-invoices`),
++  receiveDistributorPayment: (id, data) => request(`/distributors/${id}/payments`, { method: "POST", body: JSON.stringify(data) }),
++  deleteDistributorPayment: (id, entryId) => request(`/distributors/${id}/payments/${entryId}`, { method: "DELETE" }),
+   recordDistributorPayment: (id, amount, notes) =>
+     request(`/distributors/${id}/payment?amount=${amount}&notes=${encodeURIComponent(notes || "")}`, { method: "POST" }),
+ 
+@@ -225,6 +228,9 @@ export const api = {
+ 
+   // Sales Invoices
+   getSalesInvoices: (distributorId) => request(`/sales-invoices/${distributorId ? `?distributor_id=${distributorId}` : ""}`),
++  getSalesInvoicePayments: (id) => request(`/sales-invoices/${id}/payments`),
++  addSalesInvoicePayment: (id, data) => request(`/sales-invoices/${id}/payments`, { method: "POST", body: JSON.stringify(data) }),
++  deleteSalesInvoicePayment: (id, entryId) => request(`/sales-invoices/${id}/payments/${entryId}`, { method: "DELETE" }),
+   deleteSalesInvoice: (id) => request(`/sales-invoices/${id}`, { method: "DELETE" }),
+   createSalesInvoice: (data) => request("/sales-invoices/", { method: "POST", body: JSON.stringify(data) }),
+ 
+diff --git a/frontend/src/components/LedgerDetail.jsx b/frontend/src/components/LedgerDetail.jsx
+index 5eb6771..2f0bad8 100644
+--- a/frontend/src/components/LedgerDetail.jsx
++++ b/frontend/src/components/LedgerDetail.jsx
+@@ -14,7 +14,9 @@ function monthAgoStr() {
+ // for that entity and return { entries, period_debit, period_credit, balance_as_of_end }.
+ // `debitLabel`/`creditLabel` let each context phrase the two directions correctly
+ // (e.g. "Billed" vs "Owed to us" have opposite meaning between a vendor and a customer).
+-export default function LedgerDetail({ partyName, fetchLedger, debitLabel, creditLabel, balanceLabel, balanceTone = "amber", onBack }) {
++// Optional: `headerAction` (a button node shown beside the date filters), `refreshKey` (change it to reload),
++// and `onRemoveEntry(row)` (adds a Remove link on rows where `canRemoveEntry(row)` is true).
++export default function LedgerDetail({ partyName, fetchLedger, debitLabel, creditLabel, balanceLabel, balanceTone = "amber", onBack, headerAction, refreshKey, onRemoveEntry, canRemoveEntry }) {
+   const [dateFrom, setDateFrom] = useState(monthAgoStr());
+   const [dateTo, setDateTo] = useState(todayStr());
+   const [data, setData] = useState(null);
+@@ -32,7 +34,7 @@ export default function LedgerDetail({ partyName, fetchLedger, debitLabel, credi
+       setLoading(false);
+     }
+   }
+-  useEffect(() => { load(); }, [dateFrom, dateTo]);
++  useEffect(() => { load(); }, [dateFrom, dateTo, refreshKey]);
+ 
+   return (
+     <div>
+@@ -46,6 +48,7 @@ export default function LedgerDetail({ partyName, fetchLedger, debitLabel, credi
+           <Input label="From date" type="date" value={dateFrom} onChange={(e) => setDateFrom(e.target.value)} />
+           <Input label="To date" type="date" value={dateTo} onChange={(e) => setDateTo(e.target.value)} />
+           <Button variant="secondary" onClick={load}>Refresh</Button>
++          {headerAction}
+         </div>
+       </Card>
+ 
+@@ -80,6 +83,11 @@ export default function LedgerDetail({ partyName, fetchLedger, debitLabel, credi
+                 { key: "direction", label: "Direction", render: (row) => row.direction === "debit" ? debitLabel : creditLabel },
+                 { key: "payment", label: "Payment detail", render: (row) => paymentMethodLabel(row) },
+                 { key: "notes", label: "Notes", render: (row) => row.notes || "—" },
++                ...(onRemoveEntry ? [{
++                  key: "x", label: "",
++                  render: (row) => (canRemoveEntry ? canRemoveEntry(row) : true)
++                    ? <button type="button" className="text-xs text-red hover:underline" onClick={() => onRemoveEntry(row)}>Remove</button> : null,
++                }] : []),
+               ]}
+               rows={data.entries}
+             />
+diff --git a/frontend/src/components/PaymentMethodFields.jsx b/frontend/src/components/PaymentMethodFields.jsx
+index 882d09c..8da4ea7 100644
+--- a/frontend/src/components/PaymentMethodFields.jsx
++++ b/frontend/src/components/PaymentMethodFields.jsx
+@@ -45,8 +45,8 @@ export default function PaymentMethodFields({ value, onChange, direction = "outg
+ 
+       {value.payment_method === "cheque" && (
+         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+-          <Input label="Cheque number" value={value.cheque_number || ""} onChange={(e) => set("cheque_number", e.target.value)} />
+-          <Input label={incoming ? "Cheque drawn on (bank)" : "Bank"} value={value.cheque_bank || ""} onChange={(e) => set("cheque_bank", e.target.value)} />
++          <Input label="Cheque number" required={incoming} value={value.cheque_number || ""} onChange={(e) => set("cheque_number", e.target.value)} />
++          <Input label={incoming ? "Cheque drawn on (bank)" : "Bank"} required={incoming} value={value.cheque_bank || ""} onChange={(e) => set("cheque_bank", e.target.value)} />
+           {incoming && (
+             <Input label="Depositing bank (ours)" value={value.our_bank || ""} onChange={(e) => set("our_bank", e.target.value)} />
+           )}
+@@ -71,9 +71,9 @@ export default function PaymentMethodFields({ value, onChange, direction = "outg
+             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+               {incoming ? (
+                 <>
+-                  <Input label="Sender name" value={value.other_party_name || ""} onChange={(e) => set("other_party_name", e.target.value)} />
+-                  <Input label="Sender's bank" value={value.other_party_bank || ""} onChange={(e) => set("other_party_bank", e.target.value)} />
+-                  <Input label="Receiving bank (ours)" value={value.our_bank || ""} onChange={(e) => set("our_bank", e.target.value)} />
++                  <Input label="Sender name" required value={value.other_party_name || ""} onChange={(e) => set("other_party_name", e.target.value)} />
++                  <Input label="Sender's bank" required value={value.other_party_bank || ""} onChange={(e) => set("other_party_bank", e.target.value)} />
++                  <Input label="Received in bank (ours)" required value={value.our_bank || ""} onChange={(e) => set("our_bank", e.target.value)} />
+                 </>
+               ) : (
+                 <>
+@@ -97,11 +97,13 @@ export function emptyPaymentDetail() {
+   };
+ }
+ 
+-export function paymentMethodLabel(entry) {
++// incoming = money received from a customer/distributor (sender -> our bank); default = money we paid out.
++export function paymentMethodLabel(entry, incoming = false) {
+   if (!entry.payment_method) return "—";
+   if (entry.payment_method === "cash") return "Cash";
+-  if (entry.payment_method === "cheque") return `Cheque #${entry.cheque_number || "—"} (${entry.cheque_bank || "—"})`;
++  if (entry.payment_method === "cheque") return `Cheque #${entry.cheque_number || "—"} (${entry.cheque_bank || "—"})${incoming && entry.our_bank ? ` deposited in ${entry.our_bank}` : ""}`;
+   if (entry.payment_method === "online") {
++    if (incoming) return `Online from ${entry.other_party_name || "—"} (${entry.other_party_bank || "—"}) into ${entry.our_bank || "—"}`;
+     if (entry.vendor_bank_account_label) return `Online: ${entry.vendor_bank_account_label}`;
+     return `Online: ${entry.other_party_name || "—"} (${entry.other_party_bank || "—"})`;
+   }
+diff --git a/frontend/src/components/PaymentStatusModal.jsx b/frontend/src/components/PaymentStatusModal.jsx
+index d4c4672..c6041b8 100644
+--- a/frontend/src/components/PaymentStatusModal.jsx
++++ b/frontend/src/components/PaymentStatusModal.jsx
+@@ -14,7 +14,7 @@ function emptySplit(prefillAmount = "") {
+ // validate that the splits add up correctly, and formats it for display itself.
+ // `vendorBankAccounts` (outgoing only, optional): passed through to each split
+ // so a payment can be attributed to one of the vendor's registered accounts.
+-export default function PaymentStatusModal({ title, amountLabel, amount, direction, vendorBankAccounts = [], partial = false, onClose, onSubmit }) {
++export default function PaymentStatusModal({ title, amountLabel, amount, direction, vendorBankAccounts = [], partial = false, preview, onClose, onSubmit }) {
+   const [splits, setSplits] = useState([emptySplit(!partial && amount != null ? String(amount) : "")]);
+   const [payDate, setPayDate] = useState(pktToday());
+   const [saving, setSaving] = useState(false);
+@@ -107,7 +107,16 @@ export default function PaymentStatusModal({ title, amountLabel, amount, directi
+           ))}
+         </div>
+ 
+-        <Button type="button" variant="secondary" onClick={addSplit}>+ Add another payment method</Button>
++        <div className="flex flex-wrap items-center gap-3">
++          <Button type="button" variant="secondary" onClick={addSplit}>+ Add another payment method</Button>
++          {partial && amount != null && remaining > 0.01 && splits.length === 1 && (
++            <button type="button" className="text-xs text-amber-soft hover:underline" onClick={() => updateSplit(0, { amount: String(amount) })}>
++              Pay the full balance (Rs. {formatPKR(amount)})
++            </button>
++          )}
++        </div>
++
++        {preview && preview(allocated)}
+ 
+         <div className={`text-xs ${isBalanced ? "text-green" : "text-goldtext font-semibold"}`}>
+           {partial
+diff --git a/frontend/src/pages/Distributors.jsx b/frontend/src/pages/Distributors.jsx
+index 004195f..759293a 100644
+--- a/frontend/src/pages/Distributors.jsx
++++ b/frontend/src/pages/Distributors.jsx
+@@ -1,11 +1,71 @@
+ import { useEffect, useState } from "react";
+ import { api } from "../api";
+ import { generateSequentialNumber } from "../docNumbers";
+-import { Card, SectionTitle, Button, Input, Table, RowActions, formatPKR, FormPanel } from "../components/ui";
++import { Card, SectionTitle, Button, Input, Table, RowActions, formatPKR, FormPanel, confirmDialog, notify } from "../components/ui";
+ import LedgerDetail from "../components/LedgerDetail";
++import PaymentStatusModal from "../components/PaymentStatusModal";
+ 
+ const emptyForm = { distributor_number: "", name: "", contact_person: "", phone: "", address: "", city: "", payment_terms: "", credit_limit: "", opening_balance: 0 };
+ 
++// Receive money from a distributor. It clears the oldest open items first (opening balance, then invoices by date);
++// the table below the amount shows exactly what this payment will clear.
++function ReceivePaymentModal({ distributor, onClose, onDone }) {
++  const [open, setOpen] = useState(null);
++  useEffect(() => { api.getDistributorOpenInvoices(distributor.id).then(setOpen).catch(() => setOpen({ items: [], total_owed: 0 })); }, [distributor.id]);
++  if (!open) return null;
++
++  async function submit(payload) {
++    const res = await api.receiveDistributorPayment(distributor.id, payload);
++    const cleared = res.applied.filter((a) => a.cleared).length;
++    notify(`Rs. ${formatPKR(res.total)} received from ${distributor.name} — ${res.applied.length} item(s) paid${cleared ? `, ${cleared} cleared` : ""}. ${res.receipt}`, "success");
++    onDone();
++  }
++
++  const preview = (amount) => {
++    let left = amount;
++    const rows = open.items.map((it) => {
++      const take = Math.max(Math.min(left, it.balance), 0);
++      left -= take;
++      return { ...it, take, after: it.balance - take };
++    });
++    return (
++      <div className="bg-surface-2 rounded-md p-3 space-y-2">
++        <div className="text-xs text-text-muted uppercase tracking-wide">Oldest first — what this payment clears</div>
++        {rows.length === 0 ? <div className="text-sm text-text-muted">Nothing is owed.</div> : (
++          <table className="w-full text-xs">
++            <thead><tr className="text-text-muted text-left"><th className="py-1">Item</th><th>Date</th><th className="text-right">Owed</th><th className="text-right">Paying</th><th className="text-right">Left</th></tr></thead>
++            <tbody>
++              {rows.map((r) => (
++                <tr key={`${r.kind}-${r.id}`} className={r.take > 0 ? "text-text" : "text-text-muted"}>
++                  <td className="py-1">{r.number}</td>
++                  <td>{r.date ? new Date(r.date).toLocaleDateString() : "—"}</td>
++                  <td className="text-right">{formatPKR(r.balance)}</td>
++                  <td className="text-right text-green font-bold">{r.take > 0 ? formatPKR(r.take) : "—"}</td>
++                  <td className="text-right">{r.take > 0 ? (r.after <= 0.01 ? "cleared" : formatPKR(r.after)) : formatPKR(r.balance)}</td>
++                </tr>
++              ))}
++            </tbody>
++          </table>
++        )}
++        {amount > open.total_owed + 0.01 && <div className="text-xs text-red">More than the total owed (Rs. {formatPKR(open.total_owed)}).</div>}
++      </div>
++    );
++  };
++
++  return (
++    <PaymentStatusModal
++      partial
++      title={`Receive payment — ${distributor.name}`}
++      amountLabel="Total owed (open invoices)"
++      amount={open.total_owed}
++      direction="incoming"
++      preview={preview}
++      onClose={onClose}
++      onSubmit={submit}
++    />
++  );
++}
++
+ export default function Distributors() {
+   const [distributors, setDistributors] = useState([]);
+   const [balances, setBalances] = useState({});
+@@ -16,6 +76,8 @@ export default function Distributors() {
+   const [loading, setLoading] = useState(true);
+   const [search, setSearch] = useState("");
+   const [selectedDistributor, setSelectedDistributor] = useState(null);
++  const [receiveFor, setReceiveFor] = useState(null);
++  const [ledgerKey, setLedgerKey] = useState(0);
+ 
+   async function load() {
+     setLoading(true);
+@@ -79,6 +141,22 @@ export default function Distributors() {
+     load();
+   }
+ 
++  function paymentReceived() {
++    setReceiveFor(null);
++    setLedgerKey((k) => k + 1);
++    load();
++  }
++
++  async function removePayment(row) {
++    if (!(await confirmDialog(`Remove this payment of Rs. ${formatPKR(row.amount)}? What it cleared will be owed again.`, { title: "Remove payment?", confirmLabel: "Yes, remove" }))) return;
++    try {
++      await api.deleteDistributorPayment(selectedDistributor.id, row.id);
++      notify("Payment removed", "success");
++      setLedgerKey((k) => k + 1);
++      load();
++    } catch (err) { notify(err.message, "error", "Can't remove this payment"); }
++  }
++
+   const filteredDistributors = distributors.filter((d) => {
+     const q = search.trim().toLowerCase();
+     if (!q) return true;
+@@ -103,6 +181,10 @@ export default function Distributors() {
+           balanceLabel="Owed to us"
+           balanceTone="green"
+           onBack={() => setSelectedDistributor(null)}
++          refreshKey={ledgerKey}
++          headerAction={<Button onClick={() => setReceiveFor(selectedDistributor)}>Receive payment</Button>}
++          onRemoveEntry={removePayment}
++          canRemoveEntry={(row) => row.direction === "credit" && (row.ref_type === "SALES_PAYMENT" || row.ref_type === "OPENING_PAYMENT")}
+         />
+       ) : (
+       <>
+@@ -169,11 +251,16 @@ export default function Distributors() {
+                 key: "actions",
+                 label: "",
+                 render: (row) => (
++                  <div className="flex items-center gap-4">
++                  {(balances[row.id] || 0) > 0.01 && (
++                    <button type="button" className="text-xs text-green font-bold hover:underline" onClick={() => setReceiveFor(row)}>Receive payment</button>
++                  )}
+                   <RowActions
+                     onEdit={() => startEdit(row)}
+                     onDelete={() => handleDelete(row.id)}
+                     deleteConfirm={`Remove ${row.name} from active distributors? Past orders and ledger history are kept.`}
+                   />
++                  </div>
+                 ),
+               },
+             ]}
+@@ -183,6 +270,7 @@ export default function Distributors() {
+       </Card>
+       </>
+       )}
++      {receiveFor && <ReceivePaymentModal distributor={receiveFor} onClose={() => setReceiveFor(null)} onDone={paymentReceived} />}
+     </div>
+   );
+ }
+diff --git a/frontend/src/pages/SalesInvoices.jsx b/frontend/src/pages/SalesInvoices.jsx
+index baa55c8..72dce31 100644
+--- a/frontend/src/pages/SalesInvoices.jsx
++++ b/frontend/src/pages/SalesInvoices.jsx
+@@ -1,12 +1,47 @@
+ import { useEffect, useState } from "react";
+ import { api } from "../api";
+ import { generateDocNumber } from "../docNumbers";
+-import { Card, SectionTitle, Button, Input, Select, Table, Badge, formatPKR, FormPanel, confirmDialog, notify } from "../components/ui";
++import { Card, SectionTitle, Button, Input, Select, Table, Badge, Modal, formatPKR, FormPanel, confirmDialog, notify } from "../components/ui";
+ import PaymentStatusModal from "../components/PaymentStatusModal";
++import { paymentMethodLabel } from "../components/PaymentMethodFields";
+ import { printInvoice } from "../printInvoice";
+ import { useAuth } from "../auth";
+ 
+-const PAYMENT_TONES = { paid: "green", unpaid: "red" };
++const PAYMENT_TONES = { paid: "green", unpaid: "red", partial: "amber" };
++
++// paid / partly paid / unpaid — a part-paid invoice is still "unpaid" in the database, with amount_paid > 0.
++const payState = (row) => (row.payment_status === "paid" ? "paid" : (row.amount_paid || 0) > 0.01 ? "partial" : "unpaid");
++
++// Everything received on one invoice, with how it was paid, and a way to remove a mistaken entry.
++function InvoicePaymentsModal({ invoice, onClose, onChanged }) {
++  const [rows, setRows] = useState(null);
++  const load = () => api.getSalesInvoicePayments(invoice.id).then(setRows).catch(() => setRows([]));
++  useEffect(() => { load(); }, [invoice.id, invoice.amount_paid]);
++
++  async function remove(r) {
++    if (!(await confirmDialog(`Remove this payment of Rs. ${formatPKR(r.amount)}? ${invoice.invoice_number} will owe that amount again.`, { title: "Remove payment?", confirmLabel: "Yes, remove" }))) return;
++    try { await api.deleteSalesInvoicePayment(invoice.id, r.id); notify("Payment removed", "success"); onChanged(); }
++    catch (err) { notify(err.message, "error", "Can't remove this payment"); }
++  }
++
++  return (
++    <Modal title={`Payments — ${invoice.invoice_number}`} subtitle={`Total Rs. ${formatPKR(invoice.total_amount)} · Received Rs. ${formatPKR(invoice.amount_paid)} · Due Rs. ${formatPKR(invoice.balance_due)}`} onClose={onClose} wide>
++      {rows === null ? <div className="text-sm text-text-muted">Loading…</div> : (
++        <Table
++          emptyLabel="No payments recorded yet."
++          rows={rows}
++          columns={[
++            { key: "entry_date", label: "Date", render: (r) => new Date(r.entry_date).toLocaleDateString() },
++            { key: "amount", label: "Amount", mono: true, render: (r) => `Rs. ${formatPKR(r.amount)}` },
++            { key: "how", label: "How paid", render: (r) => paymentMethodLabel({ payment_method: r.payment_method, cheque_number: r.cheque_number, cheque_bank: r.cheque_bank, other_party_name: r.sender_name, other_party_bank: r.sender_bank, our_bank: r.received_bank }, true) },
++            { key: "notes", label: "Notes", render: (r) => r.notes || "—" },
++            { key: "x", label: "", render: (r) => <button type="button" className="text-xs text-red hover:underline" onClick={() => remove(r)}>Remove</button> },
++          ]}
++        />
++      )}
++    </Modal>
++  );
++}
+ 
+ function emptyLine() { return { item_id: "", quantity: "", rate: "" }; }
+ 
+@@ -25,7 +60,9 @@ export default function SalesInvoices() {
+   const [notes, setNotes] = useState("");
+   const [lines, setLines] = useState([emptyLine()]);
+   const [error, setError] = useState("");
+-  const [paymentModalInvoice, setPaymentModalInvoice] = useState(null);
++  const [paymentModalInvoice, setPaymentModalInvoice] = useState(null);   // pay the whole balance
++  const [partPayInvoice, setPartPayInvoice] = useState(null);             // record a part-payment
++  const [historyInvoice, setHistoryInvoice] = useState(null);            // list of payments
+   const [invoiceSettings, setInvoiceSettings] = useState(null);
+ 
+   async function load() {
+@@ -52,7 +89,7 @@ export default function SalesInvoices() {
+   }
+ 
+   async function markUnpaid(invoice) {
+-    if (!(await confirmDialog(`Mark ${invoice.invoice_number} as unpaid? This reverses the recorded payment in the distributor's ledger.`, { danger: false }))) return;
++    if (!(await confirmDialog(`Mark ${invoice.invoice_number} as unpaid? This reverses ${(invoice.amount_paid || 0) > 0 ? `all the payments recorded on it (Rs. ${formatPKR(invoice.amount_paid)})` : "the recorded payment"} in the distributor's ledger.`, { danger: false }))) return;
+     await api.updateSalesInvoicePaymentStatus(invoice.id, { payment_status: "unpaid" });
+     load();
+   }
+@@ -62,6 +99,14 @@ export default function SalesInvoices() {
+     load();
+   }
+ 
++  async function confirmPartPayment(payload) {
++    const inv = partPayInvoice;
++    await api.addSalesInvoicePayment(inv.id, payload);
++    const total = payload.splits.reduce((s, sp) => s + sp.amount, 0);
++    notify(`Rs. ${formatPKR(total)} received on ${inv.invoice_number}`, "success");
++    load();
++  }
++
+   function handlePrint(row) {
+     printInvoice(invoiceSettings, {
+       docType: "Sales Invoice",
+@@ -79,7 +124,9 @@ export default function SalesInvoices() {
+       taxRate: row.tax_rate,
+       taxAmount: row.tax_amount,
+       total: row.total_amount,
+-      paymentStatus: row.payment_status,
++      paymentStatus: payState(row),
++      amountPaid: row.amount_paid,
++      balanceDue: row.balance_due,
+       notes: row.notes,
+     });
+   }
+@@ -209,17 +256,29 @@ export default function SalesInvoices() {
+             {
+               key: "payment_status", label: "Payment",
+               render: (row) => (
+-                <button type="button" onClick={() => row.payment_status === "paid" ? markUnpaid(row) : setPaymentModalInvoice(row)} title="Click to change payment status">
+-                  <Badge tone={PAYMENT_TONES[row.payment_status]}>{row.payment_status}</Badge>
+-                </button>
++                <div>
++                  <button type="button" onClick={() => row.payment_status === "paid" ? markUnpaid(row) : setPaymentModalInvoice(row)}
++                    title={row.payment_status === "paid" ? "Click to mark unpaid (reverses all payments)" : "Click to receive the full balance"}>
++                    <Badge tone={PAYMENT_TONES[payState(row)]}>{payState(row) === "partial" ? "partly paid" : payState(row)}</Badge>
++                  </button>
++                  {payState(row) === "partial" && (
++                    <div className="text-[11px] text-text-muted mt-1">Received Rs. {formatPKR(row.amount_paid)} · Due Rs. {formatPKR(row.balance_due)}</div>
++                  )}
++                </div>
+               ),
+             },
+             {
+               key: "print", label: "",
+               render: (row) => (
+-                <div className="flex items-center gap-4">
++                <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
++                  {row.payment_status !== "paid" && (row.balance_due || 0) > 0.01 && (
++                    <button type="button" className="text-xs text-green font-bold hover:underline" onClick={() => setPartPayInvoice(row)}>Receive payment</button>
++                  )}
++                  {(row.amount_paid || 0) > 0 && (
++                    <button type="button" className="text-xs text-amber-soft hover:underline" onClick={() => setHistoryInvoice(row)}>Payments</button>
++                  )}
+                   <button type="button" className="text-xs text-amber-soft hover:underline" onClick={() => handlePrint(row)}>Print</button>
+-                  {canDelete && row.payment_status !== "paid" && (
++                  {canDelete && row.payment_status !== "paid" && !(row.amount_paid > 0) && (
+                     <button type="button" className="text-xs text-red hover:underline" onClick={() => handleDelete(row)}>Delete</button>
+                   )}
+                 </div>
+@@ -230,11 +289,31 @@ export default function SalesInvoices() {
+         />
+       </Card>
+ 
++      {partPayInvoice && (
++        <PaymentStatusModal
++          partial
++          title={`Receive payment — ${partPayInvoice.invoice_number}`}
++          amountLabel="Balance due"
++          amount={partPayInvoice.balance_due}
++          direction="incoming"
++          onClose={() => setPartPayInvoice(null)}
++          onSubmit={confirmPartPayment}
++        />
++      )}
++
++      {historyInvoice && (
++        <InvoicePaymentsModal
++          invoice={invoices.find((i) => i.id === historyInvoice.id) || historyInvoice}
++          onClose={() => setHistoryInvoice(null)}
++          onChanged={load}
++        />
++      )}
++
+       {paymentModalInvoice && (
+         <PaymentStatusModal
+           title={`Mark ${paymentModalInvoice.invoice_number} as Paid`}
+-          amountLabel="Invoice total"
+-          amount={paymentModalInvoice.total_amount}
++          amountLabel={(paymentModalInvoice.amount_paid || 0) > 0 ? "Balance due" : "Invoice total"}
++          amount={paymentModalInvoice.balance_due ?? paymentModalInvoice.total_amount}
+           direction="incoming"
+           onClose={() => setPaymentModalInvoice(null)}
+           onSubmit={confirmPaid}
+diff --git a/frontend/src/printInvoice.js b/frontend/src/printInvoice.js
+index 356f5dc..79b7ce5 100644
+--- a/frontend/src/printInvoice.js
++++ b/frontend/src/printInvoice.js
+@@ -15,7 +15,9 @@ export function printInvoice(settings, invoice) {
+     taxRate,
+     taxAmount,
+     total,
+-    paymentStatus,
++    paymentStatus,        // "paid" | "unpaid" | "partial"
++    amountPaid,           // optional — received so far
++    balanceDue,           // optional — still owed
+     notes,
+   } = invoice;
+ 
+@@ -53,6 +55,7 @@ export function printInvoice(settings, invoice) {
+         .status { display: inline-block; padding: 2px 10px; border-radius: 4px; font-size: 12px; font-weight: bold; }
+         .status.paid { background: #d4edda; color: #155724; }
+         .status.unpaid { background: #f8d7da; color: #721c24; }
++        .status.partial { background: #fff3cd; color: #7a5a10; }
+         @media print { body { margin: 10mm; } }
+       </style>
+     </head>
+@@ -69,7 +72,7 @@ export function printInvoice(settings, invoice) {
+           <div class="doc-title">${docType}</div>
+           <div>#${invoiceNumber}</div>
+           <div>${new Date(date).toLocaleDateString()}</div>
+-          <div style="margin-top:8px;"><span class="status ${paymentStatus}">${paymentStatus.toUpperCase()}</span></div>
++          <div style="margin-top:8px;"><span class="status ${paymentStatus}">${paymentStatus === "partial" ? "PARTLY PAID" : paymentStatus.toUpperCase()}</span></div>
+         </div>
+       </div>
+ 
+@@ -84,6 +87,7 @@ export function printInvoice(settings, invoice) {
+         <div><span>Subtotal</span><span>Rs. ${Number(subtotal).toLocaleString()}</span></div>
+         ${taxRate ? `<div><span>Tax (${taxRate}%)</span><span>Rs. ${Number(taxAmount).toLocaleString()}</span></div>` : ""}
+         <div class="grand"><span>Total</span><span>Rs. ${Number(total).toLocaleString()}</span></div>
++        ${paymentStatus === "partial" ? `<div><span>Received so far</span><span>Rs. ${Number(amountPaid || 0).toLocaleString()}</span></div><div class="grand"><span>Balance due</span><span>Rs. ${Number(balanceDue || 0).toLocaleString()}</span></div>` : ""}
+       </div>
+ 
+       ${notes ? `<div style="margin-top:16px;"><strong>Notes:</strong> ${notes}</div>` : ""}

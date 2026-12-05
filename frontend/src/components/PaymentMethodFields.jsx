@@ -45,8 +45,8 @@ export default function PaymentMethodFields({ value, onChange, direction = "outg
 
       {value.payment_method === "cheque" && (
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          <Input label="Cheque number" value={value.cheque_number || ""} onChange={(e) => set("cheque_number", e.target.value)} />
-          <Input label={incoming ? "Cheque drawn on (bank)" : "Bank"} value={value.cheque_bank || ""} onChange={(e) => set("cheque_bank", e.target.value)} />
+          <Input label="Cheque number" required={incoming} value={value.cheque_number || ""} onChange={(e) => set("cheque_number", e.target.value)} />
+          <Input label={incoming ? "Cheque drawn on (bank)" : "Bank"} required={incoming} value={value.cheque_bank || ""} onChange={(e) => set("cheque_bank", e.target.value)} />
           {incoming && (
             <Input label="Depositing bank (ours)" value={value.our_bank || ""} onChange={(e) => set("our_bank", e.target.value)} />
           )}
@@ -71,9 +71,9 @@ export default function PaymentMethodFields({ value, onChange, direction = "outg
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               {incoming ? (
                 <>
-                  <Input label="Sender name" value={value.other_party_name || ""} onChange={(e) => set("other_party_name", e.target.value)} />
-                  <Input label="Sender's bank" value={value.other_party_bank || ""} onChange={(e) => set("other_party_bank", e.target.value)} />
-                  <Input label="Receiving bank (ours)" value={value.our_bank || ""} onChange={(e) => set("our_bank", e.target.value)} />
+                  <Input label="Sender name" required value={value.other_party_name || ""} onChange={(e) => set("other_party_name", e.target.value)} />
+                  <Input label="Sender's bank" required value={value.other_party_bank || ""} onChange={(e) => set("other_party_bank", e.target.value)} />
+                  <Input label="Received in bank (ours)" required value={value.our_bank || ""} onChange={(e) => set("our_bank", e.target.value)} />
                 </>
               ) : (
                 <>
@@ -97,11 +97,13 @@ export function emptyPaymentDetail() {
   };
 }
 
-export function paymentMethodLabel(entry) {
+// incoming = money received from a customer/distributor (sender -> our bank); default = money we paid out.
+export function paymentMethodLabel(entry, incoming = false) {
   if (!entry.payment_method) return "—";
   if (entry.payment_method === "cash") return "Cash";
-  if (entry.payment_method === "cheque") return `Cheque #${entry.cheque_number || "—"} (${entry.cheque_bank || "—"})`;
+  if (entry.payment_method === "cheque") return `Cheque #${entry.cheque_number || "—"} (${entry.cheque_bank || "—"})${incoming && entry.our_bank ? ` deposited in ${entry.our_bank}` : ""}`;
   if (entry.payment_method === "online") {
+    if (incoming) return `Online from ${entry.other_party_name || "—"} (${entry.other_party_bank || "—"}) into ${entry.our_bank || "—"}`;
     if (entry.vendor_bank_account_label) return `Online: ${entry.vendor_bank_account_label}`;
     return `Online: ${entry.other_party_name || "—"} (${entry.other_party_bank || "—"})`;
   }

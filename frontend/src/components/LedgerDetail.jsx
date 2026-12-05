@@ -14,7 +14,9 @@ function monthAgoStr() {
 // for that entity and return { entries, period_debit, period_credit, balance_as_of_end }.
 // `debitLabel`/`creditLabel` let each context phrase the two directions correctly
 // (e.g. "Billed" vs "Owed to us" have opposite meaning between a vendor and a customer).
-export default function LedgerDetail({ partyName, fetchLedger, debitLabel, creditLabel, balanceLabel, balanceTone = "amber", onBack }) {
+// Optional: `headerAction` (a button node shown beside the date filters), `refreshKey` (change it to reload),
+// and `onRemoveEntry(row)` (adds a Remove link on rows where `canRemoveEntry(row)` is true).
+export default function LedgerDetail({ partyName, fetchLedger, debitLabel, creditLabel, balanceLabel, balanceTone = "amber", onBack, headerAction, refreshKey, onRemoveEntry, canRemoveEntry }) {
   const [dateFrom, setDateFrom] = useState(monthAgoStr());
   const [dateTo, setDateTo] = useState(todayStr());
   const [data, setData] = useState(null);
@@ -32,7 +34,7 @@ export default function LedgerDetail({ partyName, fetchLedger, debitLabel, credi
       setLoading(false);
     }
   }
-  useEffect(() => { load(); }, [dateFrom, dateTo]);
+  useEffect(() => { load(); }, [dateFrom, dateTo, refreshKey]);
 
   return (
     <div>
@@ -46,6 +48,7 @@ export default function LedgerDetail({ partyName, fetchLedger, debitLabel, credi
           <Input label="From date" type="date" value={dateFrom} onChange={(e) => setDateFrom(e.target.value)} />
           <Input label="To date" type="date" value={dateTo} onChange={(e) => setDateTo(e.target.value)} />
           <Button variant="secondary" onClick={load}>Refresh</Button>
+          {headerAction}
         </div>
       </Card>
 
@@ -80,6 +83,11 @@ export default function LedgerDetail({ partyName, fetchLedger, debitLabel, credi
                 { key: "direction", label: "Direction", render: (row) => row.direction === "debit" ? debitLabel : creditLabel },
                 { key: "payment", label: "Payment detail", render: (row) => paymentMethodLabel(row) },
                 { key: "notes", label: "Notes", render: (row) => row.notes || "—" },
+                ...(onRemoveEntry ? [{
+                  key: "x", label: "",
+                  render: (row) => (canRemoveEntry ? canRemoveEntry(row) : true)
+                    ? <button type="button" className="text-xs text-red hover:underline" onClick={() => onRemoveEntry(row)}>Remove</button> : null,
+                }] : []),
               ]}
               rows={data.entries}
             />

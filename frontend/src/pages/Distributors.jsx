@@ -1,10 +1,70 @@
 import { useEffect, useState } from "react";
 import { api } from "../api";
 import { generateSequentialNumber } from "../docNumbers";
-import { Card, SectionTitle, Button, Input, Table, RowActions, formatPKR, FormPanel } from "../components/ui";
+import { Card, SectionTitle, Button, Input, Table, RowActions, formatPKR, FormPanel, confirmDialog, notify } from "../components/ui";
 import LedgerDetail from "../components/LedgerDetail";
+import PaymentStatusModal from "../components/PaymentStatusModal";
 
 const emptyForm = { distributor_number: "", name: "", contact_person: "", phone: "", address: "", city: "", payment_terms: "", credit_limit: "", opening_balance: 0 };
+
+// Receive money from a distributor. It clears the oldest open items first (opening balance, then invoices by date);
+// the table below the amount shows exactly what this payment will clear.
+function ReceivePaymentModal({ distributor, onClose, onDone }) {
+  const [open, setOpen] = useState(null);
+  useEffect(() => { api.getDistributorOpenInvoices(distributor.id).then(setOpen).catch(() => setOpen({ items: [], total_owed: 0 })); }, [distributor.id]);
+  if (!open) return null;
+
+  async function submit(payload) {
+    const res = await api.receiveDistributorPayment(distributor.id, payload);
+    const cleared = res.applied.filter((a) => a.cleared).length;
+    notify(`Rs. ${formatPKR(res.total)} received from ${distributor.name} — ${res.applied.length} item(s) paid${cleared ? `, ${cleared} cleared` : ""}. ${res.receipt}`, "success");
+    onDone();
+  }
+
+  const preview = (amount) => {
+    let left = amount;
+    const rows = open.items.map((it) => {
+      const take = Math.max(Math.min(left, it.balance), 0);
+      left -= take;
+      return { ...it, take, after: it.balance - take };
+    });
+    return (
+      <div className="bg-surface-2 rounded-md p-3 space-y-2">
+        <div className="text-xs text-text-muted uppercase tracking-wide">Oldest first — what this payment clears</div>
+        {rows.length === 0 ? <div className="text-sm text-text-muted">Nothing is owed.</div> : (
+          <table className="w-full text-xs">
+            <thead><tr className="text-text-muted text-left"><th className="py-1">Item</th><th>Date</th><th className="text-right">Owed</th><th className="text-right">Paying</th><th className="text-right">Left</th></tr></thead>
+            <tbody>
+              {rows.map((r) => (
+                <tr key={`${r.kind}-${r.id}`} className={r.take > 0 ? "text-text" : "text-text-muted"}>
+                  <td className="py-1">{r.number}</td>
+                  <td>{r.date ? new Date(r.date).toLocaleDateString() : "—"}</td>
+                  <td className="text-right">{formatPKR(r.balance)}</td>
+                  <td className="text-right text-green font-bold">{r.take > 0 ? formatPKR(r.take) : "—"}</td>
+                  <td className="text-right">{r.take > 0 ? (r.after <= 0.01 ? "cleared" : formatPKR(r.after)) : formatPKR(r.balance)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+        {amount > open.total_owed + 0.01 && <div className="text-xs text-red">More than the total owed (Rs. {formatPKR(open.total_owed)}).</div>}
+      </div>
+    );
+  };
+
+  return (
+    <PaymentStatusModal
+      partial
+      title={`Receive payment — ${distributor.name}`}
+      amountLabel="Total owed (open invoices)"
+      amount={open.total_owed}
+      direction="incoming"
+      preview={preview}
+      onClose={onClose}
+      onSubmit={submit}
+    />
+  );
+}
 
 export default function Distributors() {
   const [distributors, setDistributors] = useState([]);
@@ -16,6 +76,8 @@ export default function Distributors() {
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState("");
   const [selectedDistributor, setSelectedDistributor] = useState(null);
+  const [receiveFor, setReceiveFor] = useState(null);
+  const [ledgerKey, setLedgerKey] = useState(0);
 
   async function load() {
     setLoading(true);
@@ -79,6 +141,22 @@ export default function Distributors() {
     load();
   }
 
+  function paymentReceived() {
+    setReceiveFor(null);
+    setLedgerKey((k) => k + 1);
+    load();
+  }
+
+  async function removePayment(row) {
+    if (!(await confirmDialog(`Remove this payment of Rs. ${formatPKR(row.amount)}? What it cleared will be owed again.`, { title: "Remove payment?", confirmLabel: "Yes, remove" }))) return;
+    try {
+      await api.deleteDistributorPayment(selectedDistributor.id, row.id);
+      notify("Payment removed", "success");
+      setLedgerKey((k) => k + 1);
+      load();
+    } catch (err) { notify(err.message, "error", "Can't remove this payment"); }
+  }
+
   const filteredDistributors = distributors.filter((d) => {
     const q = search.trim().toLowerCase();
     if (!q) return true;
@@ -103,6 +181,10 @@ export default function Distributors() {
           balanceLabel="Owed to us"
           balanceTone="green"
           onBack={() => setSelectedDistributor(null)}
+          refreshKey={ledgerKey}
+          headerAction={<Button onClick={() => setReceiveFor(selectedDistributor)}>Receive payment</Button>}
+          onRemoveEntry={removePayment}
+          canRemoveEntry={(row) => row.direction === "credit" && (row.ref_type === "SALES_PAYMENT" || row.ref_type === "OPENING_PAYMENT")}
         />
       ) : (
       <>
@@ -169,11 +251,16 @@ export default function Distributors() {
                 key: "actions",
                 label: "",
                 render: (row) => (
+                  <div className="flex items-center gap-4">
+                  {(balances[row.id] || 0) > 0.01 && (
+                    <button type="button" className="text-xs text-green font-bold hover:underline" onClick={() => setReceiveFor(row)}>Receive payment</button>
+                  )}
                   <RowActions
                     onEdit={() => startEdit(row)}
                     onDelete={() => handleDelete(row.id)}
                     deleteConfirm={`Remove ${row.name} from active distributors? Past orders and ledger history are kept.`}
                   />
+                  </div>
                 ),
               },
             ]}
@@ -183,6 +270,7 @@ export default function Distributors() {
       </Card>
       </>
       )}
+      {receiveFor && <ReceivePaymentModal distributor={receiveFor} onClose={() => setReceiveFor(null)} onDone={paymentReceived} />}
     </div>
   );
 }

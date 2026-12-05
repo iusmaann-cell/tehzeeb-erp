@@ -208,6 +208,9 @@ export const api = {
   updateDistributor: (id, data) => request(`/distributors/${id}`, { method: "PUT", body: JSON.stringify(data) }),
   deleteDistributor: (id) => request(`/distributors/${id}`, { method: "DELETE" }),
   getDistributorBalance: (id) => request(`/distributors/${id}/balance`),
+  getDistributorOpenInvoices: (id) => request(`/distributors/${id}/open-invoices`),
+  receiveDistributorPayment: (id, data) => request(`/distributors/${id}/payments`, { method: "POST", body: JSON.stringify(data) }),
+  deleteDistributorPayment: (id, entryId) => request(`/distributors/${id}/payments/${entryId}`, { method: "DELETE" }),
   recordDistributorPayment: (id, amount, notes) =>
     request(`/distributors/${id}/payment?amount=${amount}&notes=${encodeURIComponent(notes || "")}`, { method: "POST" }),
 
@@ -225,6 +228,9 @@ export const api = {
 
   // Sales Invoices
   getSalesInvoices: (distributorId) => request(`/sales-invoices/${distributorId ? `?distributor_id=${distributorId}` : ""}`),
+  getSalesInvoicePayments: (id) => request(`/sales-invoices/${id}/payments`),
+  addSalesInvoicePayment: (id, data) => request(`/sales-invoices/${id}/payments`, { method: "POST", body: JSON.stringify(data) }),
+  deleteSalesInvoicePayment: (id, entryId) => request(`/sales-invoices/${id}/payments/${entryId}`, { method: "DELETE" }),
   deleteSalesInvoice: (id) => request(`/sales-invoices/${id}`, { method: "DELETE" }),
   createSalesInvoice: (data) => request("/sales-invoices/", { method: "POST", body: JSON.stringify(data) }),
 

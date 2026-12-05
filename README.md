@@ -714,3 +714,10 @@ Corrected cost now follows stock moved between warehouses/tanks (the IN and OUT 
 ## Phase 32 — output item shown in the production order list
 
 `ProductionOrders.jsx`: the Order # column now shows the output item name (primary output; any non-loss output if none is primary) under the order number, and the search box also matches the output item name. Frontend only.
+
+## Phase 33 — part-payments on sales invoices + distributor payments that clear invoices first-in-first-out
+
+- **Sales Invoices**: every unpaid invoice has **Receive payment** (any amount up to the balance; one or several methods) and **Payments** (history, with Remove for a mistaken entry). The list shows *Received / Due* and a **partly paid** badge; the invoice flips to paid when the balance reaches zero. Marking an invoice unpaid reverses all its payments. An invoice with payments can't be deleted.
+- **Distributors**: **Receive payment** on the list and inside the ledger. The amount clears the opening balance first, then invoices by date (FIFO); the dialog previews exactly what it will clear. Overpaying (advances) is rejected. Payment lines in the ledger have a Remove link.
+- **Methods** — cash; cheque (cheque number + bank it is drawn on); online (sender name, sender's bank, and *our* bank that received it). Details are stored on each ledger credit line and shown in the ledger.
+- No new tables or columns: `backend/app/receivables.py` derives balances from the distributor ledger (`SALES_PAYMENT` / `OPENING_PAYMENT` credits). New endpoints: `GET/POST /sales-invoices/{id}/payments`, `DELETE /sales-invoices/{id}/payments/{entry}`, `GET /distributors/{id}/open-invoices`, `POST /distributors/{id}/payments`, `DELETE /distributors/{id}/payments/{entry}`.

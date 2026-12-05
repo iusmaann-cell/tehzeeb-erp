@@ -2,7 +2,7 @@ import datetime
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 from typing import List
-from .. import models, schemas
+from .. import models, schemas, receivables
 from ..database import get_db
 from ..security import require_action
 
@@ -321,7 +321,7 @@ def create_sales_invoice(invoice: schemas.SalesInvoiceCreate, db: Session = Depe
 
     db.commit()
     db.refresh(db_invoice)
-    return db_invoice
+    return _invoice_out(db_invoice, db)
 
 
 @router.get("/sales-invoices/", response_model=List[schemas.SalesInvoiceOut])
@@ -329,86 +329,104 @@ def list_sales_invoices(distributor_id: int = None, db: Session = Depends(get_db
     query = db.query(models.SalesInvoice)
     if distributor_id:
         query = query.filter(models.SalesInvoice.distributor_id == distributor_id)
-    return query.order_by(models.SalesInvoice.id.desc()).all()
+    return receivables.decorate_invoices(query.order_by(models.SalesInvoice.id.desc()).all(), db)
 
 
-def _validate_incoming_split(split: schemas.PaymentSplitLine):
-    if split.amount <= 0:
-        raise HTTPException(status_code=400, detail="Each payment split must be greater than zero")
-    if split.payment_method == models.PaymentMethod.cheque:
-        if not split.cheque_number or not split.cheque_bank:
-            raise HTTPException(status_code=400, detail="Cheque payments need a cheque number and bank")
-    elif split.payment_method == models.PaymentMethod.online:
-        if not split.other_party_name or not split.other_party_bank:
-            raise HTTPException(status_code=400, detail="Online transfers need the other party's name and bank")
+def _get_invoice(invoice_id: int, db: Session) -> models.SalesInvoice:
+    invoice = db.query(models.SalesInvoice).filter(models.SalesInvoice.id == invoice_id).first()
+    if not invoice:
+        raise HTTPException(status_code=404, detail="Sales invoice not found")
+    return invoice
 
 
-def _validate_splits_total(update: schemas.PaymentStatusUpdate, total_owed: float):
-    if update.payment_status != models.PaymentStatus.paid:
-        return
-    if not update.splits:
-        raise HTTPException(status_code=400, detail="At least one payment split is required when marking as paid")
-    for split in update.splits:
-        _validate_incoming_split(split)
-    splits_total = sum(s.amount for s in update.splits)
-    if abs(splits_total - total_owed) > 0.01:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Payment splits add up to Rs. {splits_total:,.2f}, but the amount owed is Rs. {total_owed:,.2f}",
-        )
+def _invoice_out(invoice: models.SalesInvoice, db: Session) -> models.SalesInvoice:
+    return receivables.decorate_invoices([invoice], db)[0]
 
 
 @router.patch("/sales-invoices/{invoice_id}/payment-status", response_model=schemas.SalesInvoiceOut)
 def update_sales_invoice_payment_status(invoice_id: int, update: schemas.PaymentStatusUpdate, db: Session = Depends(get_db)):
     """
-    Marks a sales invoice paid or unpaid. Marking paid posts one credit to the
-    distributor's ledger per payment split — together they must add up to the
-    full invoice total. Marking unpaid again reverses every one of those entries.
+    Marks a sales invoice paid or unpaid.
+    * paid: receives the WHOLE remaining balance in one go — the splits must add up to what is still owed
+      (for an invoice with part-payments already recorded that is the balance, not the invoice total).
+    * unpaid: reverses EVERY payment recorded on the invoice (part-payments included).
+    To receive only part of the amount, use POST /sales-invoices/{id}/payments instead.
     """
-    invoice = db.query(models.SalesInvoice).filter(models.SalesInvoice.id == invoice_id).first()
-    if not invoice:
-        raise HTTPException(status_code=404, detail="Sales invoice not found")
-
-    _validate_splits_total(update, invoice.total_amount)
-
-    existing_payments = db.query(models.DistributorLedgerEntry).filter(
-        models.DistributorLedgerEntry.ref_type == "SALES_PAYMENT",
-        models.DistributorLedgerEntry.ref_id == invoice.id,
-    ).all()
+    invoice = _get_invoice(invoice_id, db)
+    paid_so_far = receivables.paid_by_invoice(db, [invoice.id]).get(invoice.id, 0.0)
 
     if update.payment_status == models.PaymentStatus.paid:
-        if existing_payments:
+        owed = receivables.invoice_balance(invoice, paid_so_far)
+        if owed <= receivables.EPS:
             raise HTTPException(status_code=400, detail="This invoice is already marked paid")
-        payment_date = update.payment_date or datetime.datetime.utcnow()
-        split_count = len(update.splits)
-        for i, split in enumerate(update.splits, start=1):
-            note = update.notes or f"Payment received for {invoice.invoice_number}"
-            if split_count > 1:
-                note += f" (split {i}/{split_count})"
-            db.add(models.DistributorLedgerEntry(
-                distributor_id=invoice.distributor_id,
-                direction=models.LedgerDirection.credit,
-                amount=split.amount,
-                ref_type="SALES_PAYMENT",
-                ref_id=invoice.id,
-                entry_date=payment_date,
-                notes=note,
-                payment_method=split.payment_method,
-                cheque_number=split.cheque_number,
-                cheque_bank=split.cheque_bank,
-                our_bank=split.our_bank,
-                other_party_name=split.other_party_name,
-                other_party_bank=split.other_party_bank,
-            ))
-        invoice.payment_status = models.PaymentStatus.paid
+        if not update.splits:
+            raise HTTPException(status_code=400, detail="At least one payment split is required when marking as paid")
+        total = round(sum(s.amount for s in update.splits), 2)
+        if abs(total - owed) > 0.01:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Payment splits add up to Rs. {total:,.2f}, but the amount owed is Rs. {owed:,.2f}",
+            )
+        receivables.receive_for_invoice(db, invoice, update.splits, update.payment_date, update.notes)
     else:
-        for entry in existing_payments:
+        for entry in db.query(models.DistributorLedgerEntry).filter(
+            models.DistributorLedgerEntry.ref_type == "SALES_PAYMENT",
+            models.DistributorLedgerEntry.ref_id == invoice.id,
+        ).all():
             db.delete(entry)
         invoice.payment_status = models.PaymentStatus.unpaid
 
     db.commit()
     db.refresh(invoice)
-    return invoice
+    return _invoice_out(invoice, db)
+
+
+@router.get("/sales-invoices/{invoice_id}/payments")
+def list_sales_invoice_payments(invoice_id: int, db: Session = Depends(get_db)):
+    """Every payment received against this invoice, oldest first, with how it was paid."""
+    invoice = _get_invoice(invoice_id, db)
+    rows = db.query(models.DistributorLedgerEntry).filter(
+        models.DistributorLedgerEntry.ref_type == "SALES_PAYMENT",
+        models.DistributorLedgerEntry.ref_id == invoice.id,
+        models.DistributorLedgerEntry.direction == models.LedgerDirection.credit,
+    ).order_by(models.DistributorLedgerEntry.entry_date, models.DistributorLedgerEntry.id).all()
+    return [{
+        "id": r.id, "amount": r.amount, "entry_date": r.entry_date,
+        "payment_method": getattr(r.payment_method, "value", r.payment_method),
+        "cheque_number": r.cheque_number, "cheque_bank": r.cheque_bank,
+        "sender_name": r.other_party_name, "sender_bank": r.other_party_bank, "received_bank": r.our_bank,
+        "notes": r.notes,
+    } for r in rows]
+
+
+@router.post("/sales-invoices/{invoice_id}/payments", response_model=schemas.SalesInvoiceOut)
+def add_sales_invoice_payment(invoice_id: int, body: schemas.ReceiptCreate, db: Session = Depends(get_db)):
+    """
+    Records a partial (or final) payment against ONE invoice — e.g. 300,000 on the 1st, 500,000 on the 10th.
+    Any amount above zero up to what is still owed; once nothing is owed the invoice flips to paid by itself.
+    """
+    invoice = _get_invoice(invoice_id, db)
+    receivables.receive_for_invoice(db, invoice, body.splits, body.payment_date, body.notes)
+    db.commit()
+    db.refresh(invoice)
+    return _invoice_out(invoice, db)
+
+
+@router.delete("/sales-invoices/{invoice_id}/payments/{entry_id}", response_model=schemas.SalesInvoiceOut)
+def delete_sales_invoice_payment(invoice_id: int, entry_id: int, db: Session = Depends(get_db)):
+    """Removes one recorded payment line (entered by mistake); the invoice owes that amount again."""
+    invoice = _get_invoice(invoice_id, db)
+    entry = db.query(models.DistributorLedgerEntry).filter(
+        models.DistributorLedgerEntry.id == entry_id,
+        models.DistributorLedgerEntry.ref_type == "SALES_PAYMENT",
+        models.DistributorLedgerEntry.ref_id == invoice.id,
+    ).first()
+    if not entry:
+        raise HTTPException(status_code=404, detail="Payment not found")
+    receivables.remove_receipt_entry(db, invoice.distributor_id, entry_id)
+    db.commit()
+    db.refresh(invoice)
+    return _invoice_out(invoice, db)
 
 
 @router.delete("/sales-invoices/{invoice_id}", dependencies=[Depends(require_action("delete_sales_invoices"))])

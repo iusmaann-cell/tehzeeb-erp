@@ -195,9 +195,9 @@ class POLineOut(POLineBase):
 
 class PaymentSplitLine(BaseModel):
     """One slice of a (possibly split) payment — e.g. part cash, part a specific
-    bank transfer. The amounts across all splits for one payment must add up to
-    the full amount owed; this isn't a partial-payment feature, just multiple
-    methods/accounts covering one full payment."""
+    bank transfer. For incoming money: other_party_name = who sent it, other_party_bank =
+    the sender's bank, our_bank = the bank of ours that received it, cheque_bank = the bank
+    the cheque is drawn on. For outgoing money (vendors) our_bank is OUR sending bank."""
     amount: float
     payment_method: PaymentMethod
     cheque_number: Optional[str] = None
@@ -259,6 +259,15 @@ class PurchaseOrderOut(BaseModel):
 
 class POPaymentCreate(BaseModel):
     """One (part-)payment against a purchase order — any amount up to what is still owed."""
+    payment_date: Optional[datetime.datetime] = None
+    splits: List[PaymentSplitLine]
+    notes: Optional[str] = None
+
+
+class ReceiptCreate(BaseModel):
+    """Money received from a distributor: a part-payment (or the final one) on one invoice, or a payment
+    from a distributor that is applied to their oldest open invoices first. Any amount up to what is owed;
+    `splits` lets one payment be made of several methods (e.g. part cash, part cheque)."""
     payment_date: Optional[datetime.datetime] = None
     splits: List[PaymentSplitLine]
     notes: Optional[str] = None
@@ -778,6 +787,8 @@ class SalesInvoiceOut(BaseModel):
     tax_amount: float
     total_amount: float
     payment_status: PaymentStatus
+    amount_paid: float = 0.0      # received so far (from the ledger) — not a stored column
+    balance_due: float = 0.0      # still owed
     notes: Optional[str] = None
     lines: List[SalesInvoiceLineOut]
     class Config:

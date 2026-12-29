@@ -1,0 +1,89 @@
+diff --git a/README.md b/README.md
+index 7ecda4b..fca61d2 100644
+--- a/README.md
++++ b/README.md
+@@ -721,3 +721,7 @@ Corrected cost now follows stock moved between warehouses/tanks (the IN and OUT
+ - **Distributors**: **Receive payment** on the list and inside the ledger. The amount clears the opening balance first, then invoices by date (FIFO); the dialog previews exactly what it will clear. Overpaying (advances) is rejected. Payment lines in the ledger have a Remove link.
+ - **Methods** — cash; cheque (cheque number + bank it is drawn on); online (sender name, sender's bank, and *our* bank that received it). Details are stored on each ledger credit line and shown in the ledger.
+ - No new tables or columns: `backend/app/receivables.py` derives balances from the distributor ledger (`SALES_PAYMENT` / `OPENING_PAYMENT` credits). New endpoints: `GET/POST /sales-invoices/{id}/payments`, `DELETE /sales-invoices/{id}/payments/{entry}`, `GET /distributors/{id}/open-invoices`, `POST /distributors/{id}/payments`, `DELETE /distributors/{id}/payments/{entry}`.
++
++## Phase 34 — move a sales order to another distributor and link it to an invoice (one-time tool)
++
++`one_time_cleanup.py`: `SO_RELINK="<SO number>><distributor number>><invoice number>"` changes the sales order's distributor and links the invoice to it. If the invoice is under a different distributor, the invoice and its distributor-ledger entries (the invoice debit and any payments) move to the new distributor too, so both ledgers stay correct. Refuses if the invoice is already linked to another order. Dry run unless `PURGE_PO_DRY_RUN=0`; JSON backup in `purge_backups/` (`relink_*.json`). Remove the variable afterwards.
+diff --git a/backend/app/one_time_cleanup.py b/backend/app/one_time_cleanup.py
+index bae3f14..e4a82fa 100644
+--- a/backend/app/one_time_cleanup.py
++++ b/backend/app/one_time_cleanup.py
+@@ -541,9 +541,72 @@ def add_po_lot():
+         db.close()
+ 
+ 
++def relink_sales_order():
++    """SO_RELINK="<SO number>><distributor number>><invoice number>" — move a sales order to another distributor
++    and link it to a sales invoice. If the invoice sits under a different distributor, the invoice and everything
++    posted for it in the distributor ledger (the invoice debit and any payments) moves to the new distributor too,
++    so both ledgers stay correct. Dry run unless PURGE_PO_DRY_RUN=0; JSON backup in purge_backups/."""
++    spec = (os.getenv("SO_RELINK") or "").strip()
++    if not spec:
++        return
++    dry = os.getenv("PURGE_PO_DRY_RUN", "1") != "0"
++    db = SessionLocal()
++    try:
++        parts = [p.strip() for p in spec.split(">")]
++        if len(parts) != 3 or not all(parts):
++            print('[relink] SO_RELINK must look like "SO-...>DIST-...>SINV-..."'); return
++        so_no, dist_no, inv_no = parts
++        so = db.query(models.SalesOrder).filter(models.SalesOrder.so_number == so_no).first()
++        dist = db.query(models.Distributor).filter(models.Distributor.distributor_number == dist_no).first()
++        inv = db.query(models.SalesInvoice).filter(models.SalesInvoice.invoice_number == inv_no).first()
++        for label, obj, key in (("sales order", so, so_no), ("distributor", dist, dist_no), ("invoice", inv, inv_no)):
++            if not obj:
++                print(f"[relink] {label} {key}: not found — nothing done"); return
++        old_so_dist = db.query(models.Distributor).filter(models.Distributor.id == so.distributor_id).first()
++        old_inv_dist = db.query(models.Distributor).filter(models.Distributor.id == inv.distributor_id).first()
++        ledger = db.query(models.DistributorLedgerEntry).filter(
++            models.DistributorLedgerEntry.ref_type.in_(("SALES_INVOICE", "SALES_PAYMENT")),
++            models.DistributorLedgerEntry.ref_id == inv.id).all()
++        others = db.query(models.SalesInvoice).filter(
++            models.SalesInvoice.sales_order_id == so.id, models.SalesInvoice.id != inv.id).all()
++        print(f"[relink] {'DRY RUN — ' if dry else ''}{so_no} (id {so.id}) is under {old_so_dist.name if old_so_dist else so.distributor_id}"
++              f" -> will be {dist.name} ({dist_no}, id {dist.id})")
++        print(f"[relink]   invoice {inv_no} (id {inv.id}) total {inv.total_amount:,.2f} status {inv.payment_status.value} is under "
++              f"{old_inv_dist.name if old_inv_dist else inv.distributor_id}; currently linked to sales order id {inv.sales_order_id}")
++        print(f"[relink]   its ledger entries: {[(e.id, e.ref_type, e.direction.value, e.amount, e.distributor_id) for e in ledger]}")
++        if others:
++            print(f"[relink]   note: the order already has other invoice(s): {[o.invoice_number for o in others]}")
++        if inv.sales_order_id and inv.sales_order_id != so.id:
++            print("[relink]   ABORTED — the invoice is already linked to a different sales order; nothing changed."); return
++        move = inv.distributor_id != dist.id
++        print(f"[relink]   invoice {'WILL MOVE to ' + dist.name + ' together with ' + str(len(ledger)) + ' ledger entr' + ('y' if len(ledger) == 1 else 'ies') if move else 'is already under ' + dist.name + ' — ledger needs no change'}")
++        if dry:
++            print("[relink]   dry run only — nothing changed. Set PURGE_PO_DRY_RUN=0 to apply."); return
++        backup = {"sales_order": _row(so), "invoice": _row(inv), "ledger": [_row(e) for e in ledger]}
++        folder = pathlib.Path(file_storage.UPLOADS_DIR) / "purge_backups"
++        folder.mkdir(parents=True, exist_ok=True)
++        path = folder / f"relink_{so_no}_{datetime.datetime.utcnow():%Y%m%d_%H%M%S}.json"
++        path.write_text(json.dumps(backup, indent=2, default=str))
++        print(f"[relink]   backup written: {path}")
++        so.distributor_id = dist.id
++        inv.sales_order_id = so.id
++        if move:
++            inv.distributor_id = dist.id
++            for e in ledger:
++                e.distributor_id = dist.id
++        db.commit()
++        print(f"[relink]   DONE — {so_no} now belongs to {dist.name} and is linked to {inv_no}.")
++    except Exception as e:
++        db.rollback()
++        print(f"[relink]   FAILED, nothing changed: {e}")
++    finally:
++        db.close()
++
++
+ def run():
+     correct_po_rate()
+     add_po_lot()
++    relink_sales_order()
+     purge_sales_invoices()
+     relink_batches()
+     purge_orphan_payments()
